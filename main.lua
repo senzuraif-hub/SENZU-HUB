@@ -1,2481 +1,2166 @@
 --[[
-	CarTHub v1.0.0 — Server Rejoiner pro Steal a Brainrot
-	Určeno pro Delta Executor (funguje i v dalších executorech se standardními funkcemi).
+  WexHub Finder  v1.0.0  (2026-12-16)
+  Steal a Brainrot: server finder, server hopper, scanner bot and auto joiner.
+  Single file for Delta (Android) and other UNC-style executors.
 
-	SPUŠTĚNÍ
-	  Zkopíruj CELÝ tento soubor do Delta a dej Execute. Okno CarTHub se otevře
-	  uprostřed obrazovky.
+  Modes
+    FINDER   scan the current server, hop to the next public server until a brainrot
+             passes the filter, then stop, mark it (ESP) and notify.
+    SCANNER  bot mode for alt accounts: scan, report everything above "report min"
+             to your relay server (and/or Discord webhook), hop, repeat forever.
+    JOINER   listen to the relay feed and auto join the best matching server,
+             then verify the brainrot is really there.
 
-	CO DĚLÁ
-	  • Server Rejoiner: po zapnutí přepínače přechází mezi veřejnými servery stejné
-	    hry. Server vybírá z veřejného seznamu Roblox API (games.roblox.com) a připojí
-	    tě přes TeleportService:TeleportToPlaceInstance.
-	  • Po přechodu se CarTHub sám znovu spustí (queue_on_teleport) a pokračuje, dokud
-	    přepínač nevypneš. Nastavení se ukládá do workspace executoru (složka CarTHub).
-	  • Ochrany: nastavitelná doba v serveru, min. 8 s mezi pokusy, max. 20 pokusů za
-	    10 minut, rostoucí čekání po chybě a samovypnutí po 6 chybách za sebou.
-
-	OVLÁDÁNÍ
-	  • Okno posuneš tažením za horní lištu, tlačítko × ho schová do plovoucího „C“.
-	  • Plovoucí tlačítko jde přetáhnout, ťuknutím okno znovu otevřeš.
-	  • Na PC okno skryje/ukáže klávesa RightShift.
-	  • „Ukončit CarTHub“ (2× ťuknout) skript úplně vypne včetně rejoineru.
-
-	Celý skript je uložený jako text v CARTHUB_SOURCE, aby ho šlo po teleportu znovu
-	spustit. Nastavitelné hodnoty jsou v tabulce CONFIG na začátku tohoto textu.
+  Every build-dependent game value lives in GAME below, with where it came from.
+  Nothing in GAME was measured on today's game build: use Info -> "Diagnostický dump"
+  once in the game to confirm the paths (see README).
 ]]
 
-local CARTHUB_SOURCE =[==========[
--- CarTHub – jádro skriptu. Spouští ho vnější obal CarTHub.lua (nebo fronta po teleportu).
--- Parametry: (vlastní zdrojový text, režim "manual"/"teleport", přenesený stav JSON)
-local selfSourceArg, launchModeArg, carriedStateArg = ...
-
-local VERSION = "1.0.0"
-local SELF_SOURCE = (type(selfSourceArg) == "string" and selfSourceArg ~= "") and selfSourceArg or nil
-local LAUNCH_MODE = (launchModeArg == "teleport") and "teleport" or "manual"
-local CARRIED_STATE = (type(carriedStateArg) == "string" and carriedStateArg ~= "") and carriedStateArg or nil
-
 --------------------------------------------------------------------------------
--- Hra a konfigurace (všechny nastavitelné hodnoty na jednom místě)
+-- User config (change here if you want; most of it is also in the GUI)
 --------------------------------------------------------------------------------
--- Ověřeno 2026-12-15: stránka roblox.com/games/109983668079237/Steal-a-Brainrot
--- (tvůrce SpyderSammy) a veřejné API games.roblox.com vrátilo pro toto Place ID
--- servery s maxPlayers = 8. Teleporty vždy používají game.PlaceId zjištěné za běhu,
--- tahle hodnota slouží jen ke kontrole, že jsi ve správné hře.
-local TARGET_GAME = { placeId = 109983668079237, name = "Steal a Brainrot" }
-
 local CONFIG = {
-	folder = "CarTHub",
-	settingsFile = "CarTHub/settings.json",
-	coreFile = "CarTHub/core.lua",
-	settingsFallbackFile = "CarTHub_settings.json",
-	coreFallbackFile = "CarTHub_core.lua",
-	serversUrl = "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100",
-
-	defaultDwell = 30, -- výchozí doba v serveru před dalším přechodem (s)
-	minDwell = 10,
-	maxDwell = 600,
-	enableGrace = 3, -- po zapnutí přepínače: první pokus za 3 s
-	minSpacing = 8, -- min. rozestup dvou pokusů o teleport (s), platí i přes servery
-	rateWindow = 600, -- okno limitu pokusů: 10 min
-	maxAttemptsPerWindow = 20, -- max. pokusů o teleport za okno
-	backoffBase = 6, -- první čekání po chybě (s), pak se zdvojnásobuje
-	backoffMax = 120,
-	maxConsecutiveFailures = 6, -- po tolika chybách za sebou se rejoiner sám vypne
-	apiCooldown = 60, -- pauza dotazů na Roblox API po odpovědi 429
-	teleportNoResponse = 25, -- Roblox teleport vůbec nezahájil (žádný TeleportState)
-	teleportHardTimeout = 75, -- teleport běží, ale nedokončil se
-	serverCacheTTL = 120, -- jak dlouho platí stažený seznam serverů (s)
-	maxPagesPerAttempt = 3,
-	topPick = 8, -- režimy Plnější/Prázdnější: náhodně z 8 nejvhodnějších
-	visitedTTL = 2700, -- 45 min se do navštíveného serveru nevracíme
-	maxVisited = 150,
-	pendingMaxAge = 600,
-	logLines = 8,
-	baseWidth = 380,
-	baseHeight = 490,
+	SCRIPT_FILE = "WexHubFinder.lua", -- file in the executor workspace, re-run after every hop
+	SCRIPT_URL = "",                  -- optional raw URL instead of SCRIPT_FILE (loadstring(HttpGet))
+	DATA_DIR = "WexHubFinder",        -- folder for settings/state/dumps in the executor workspace
+	ALLOW_OTHER_PLACES = false,       -- true = run even if PlaceId is not Steal a Brainrot
+	RESUME_WINDOW = 600,              -- seconds: resume an active mode after a hop only if saved this recently
+	SETTLE_MIN = 2.5,                 -- seconds to keep rescanning after joining before trusting the result
+	SETTLE_MAX = 9,                   -- hard cap on settle time
+	SCAN_STEP = 0.75,                 -- seconds between settle rescans
+	PLOTS_WAIT = 15,                  -- seconds to wait for the plots folder after joining
+	TELEPORT_TIMEOUT = 20,            -- seconds without TeleportInitFailed before trying the next server
+	RESTRICTED_STRIKES = 3,           -- consecutive "Unauthorized/773" failures before giving up
+	VISITED_TTL = 3600,               -- seconds a visited server stays skipped
+	VISITED_MAX = 2000,
+	TRIED_TTL = 900,                  -- joiner: do not rejoin the same server for this long
+	SERVER_PAGES = 5,                 -- pages of 100 servers before the list restarts
+	POLL_INTERVAL = 1.0,              -- joiner: relay polling interval when WebSocket is unavailable
+	WS_RETRY = 30,                    -- seconds between WebSocket connect attempts
+	FEED_MAX = 30,
+	FEED_MAX_AGE = 180,               -- seconds before a feed entry is dropped from the list
+	WEBHOOK_INTERVAL = 1.5,           -- seconds between Discord webhook posts
+	REPORT_MAX_ITEMS = 12,
+	ESP_MAX = 10,
+	STREAM_ASSIST = true,             -- if StreamingEnabled, ask the engine to stream around each plot
 }
 
---[[CARTHUB_LOGIC_BEGIN]]
 --------------------------------------------------------------------------------
--- Čistá logika bez Roblox API (testovatelná mimo hru)
+-- Build-dependent game data (single source of truth)
 --------------------------------------------------------------------------------
-local Logic = {}
+local GAME = {
+	-- PlaceId: public server list API answered for this id (stored copy 2026-12-15),
+	-- and multiple public Steal a Brainrot scripts check the same id.
+	PLACE_ID = 109983668079237,
+	-- Server size: server list API showed maxPlayers = 8 (2026-12-15). Informational only.
+	MAX_PLAYERS_SEEN = 8,
+	-- Instance names: taken from public Steal a Brainrot scripts (2025-2026).
+	-- NOT measured on the current build. The scanner also runs a generic search
+	-- (any BillboardGui with a "$x/s" label) so a renamed path degrades, not breaks.
+	PATHS = {
+		PLOTS = "Plots",                                     -- workspace.Plots (public scripts)
+		PLOT_SIGN = "PlotSign",                              -- plot owner sign (public scripts)
+		YOUR_BASE = "YourBase",                              -- PlotSign.YourBase.Enabled = own plot (public scripts)
+		SIGN_LABEL = { "SurfaceGui", "Frame", "TextLabel" }, -- owner text, "Name's Base" / "Empty Base" (public scripts)
+		PODIUMS = "AnimalPodiums",                           -- plot.AnimalPodiums.<n> (public scripts)
+		OVERHEAD_PATH = { "Base", "Spawn", "Attachment", "AnimalOverhead" }, -- podium -> BillboardGui (public scripts)
+		LABEL_NAME = "DisplayName",                          -- (public scripts)
+		LABEL_RARITY = "Rarity",                             -- (public scripts)
+		LABEL_MUTATION = "Mutation",                         -- (public scripts)
+		LABEL_GEN = "Generation",                            -- UNVERIFIED name; generic "$x/s" match is the fallback
+		LABEL_STOLEN = "Stolen",                             -- UNVERIFIED, informational only
+		MOVING = "MovingAnimals",                            -- shop conveyor brainrots (public scripts)
+		EXTRA_ROOTS = { "Debris" },                          -- UNVERIFIED extra roots for the generic search
+	},
+	-- Used only by the name heuristic when the DisplayName label is missing.
+	RARITY_WORDS = { "common", "rare", "epic", "legendary", "mythic", "brainrot god", "secret", "og" },
+}
 
-function Logic.clamp(n, lo, hi)
-	if n ~= n then
-		return lo
-	end
-	if n < lo then
-		return lo
-	end
-	if n > hi then
-		return hi
-	end
-	return n
+local unpack = unpack or table.unpack
+
+--------------------------------------------------------------------------------
+-- Core: pure logic, no Roblox globals. Testable outside the game.
+--------------------------------------------------------------------------------
+local Core = {}
+Core.VERSION = "1.0.0"
+
+local SUFFIX = { [""] = 1, K = 1e3, M = 1e6, B = 1e9, T = 1e12, Q = 1e15, QA = 1e15, QI = 1e18, SX = 1e21 }
+
+function Core.trim(s)
+	if type(s) ~= "string" then return "" end
+	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
-function Logic.isNumber(v)
-	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+function Core.stripRich(s)
+	if type(s) ~= "string" then return "" end
+	return Core.trim((s:gsub("<[^>]->", "")))
 end
 
-function Logic.isServerId(v)
-	return type(v) == "string" and #v >= 8 and #v <= 64 and string.match(v, "^[%w%-]+$") ~= nil
+local function finite(n)
+	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+Core.finite = finite
+
+local function applySuffix(num, suf)
+	local n = tonumber(num)
+	local m = SUFFIX[suf]
+	if not n or not m then return nil end
+	local v = n * m
+	if not finite(v) or v < 0 then return nil end
+	return v
 end
 
-function Logic.shortId(id)
-	if type(id) ~= "string" or id == "" then
-		return "?"
-	end
-	return string.sub(id, 1, 8)
-end
-
-function Logic.formatClock(seconds)
-	seconds = math.max(0, math.floor(seconds))
-	local h = math.floor(seconds / 3600)
-	local m = math.floor((seconds % 3600) / 60)
-	local s = seconds % 60
-	if h > 0 then
-		return string.format("%d:%02d:%02d", h, m, s)
-	end
-	return string.format("%d:%02d", m, s)
-end
-
-function Logic.formatDwell(seconds)
-	seconds = math.floor(seconds)
-	if seconds < 60 then
-		return string.format("%d s", seconds)
-	end
-	local m = math.floor(seconds / 60)
-	local s = seconds % 60
-	if s == 0 then
-		return string.format("%d min", m)
-	end
-	return string.format("%d min %d s", m, s)
-end
-
--- Do 60 s krok 5 s, nad 60 s krok 30 s.
-function Logic.snapDwell(v, minV, maxV)
-	v = math.floor(v + 0.5)
-	if v <= 60 then
-		v = math.floor(v / 5 + 0.5) * 5
-	else
-		v = math.floor(v / 30 + 0.5) * 30
-	end
-	return Logic.clamp(v, minV, maxV)
-end
-
-function Logic.stepDwell(value, direction, minV, maxV)
-	local v
-	if direction > 0 then
-		if value < 60 then
-			v = math.min(value + 5, 60)
-		else
-			v = value + 30
-		end
-	else
-		if value > 60 then
-			v = math.max(value - 30, 60)
-		else
-			v = value - 5
-		end
-	end
-	return Logic.clamp(v, minV, maxV)
-end
-
--- Odpověď games.roblox.com/v1/games/{placeId}/servers/Public → seznam {id, playing, maxPlayers}
-function Logic.parseServerPage(decoded)
-	if type(decoded) ~= "table" then
-		return nil, nil, "neplatná odpověď Roblox API"
-	end
-	if type(decoded.errors) == "table" then
-		local first = decoded.errors[1]
-		local message = "neznámá chyba"
-		if type(first) == "table" and type(first.message) == "string" then
-			message = first.message
-		end
-		return nil, nil, "Roblox API: " .. message
-	end
-	if type(decoded.data) ~= "table" then
-		return nil, nil, "Roblox API nevrátilo seznam serverů"
-	end
-	local list = {}
-	for _, entry in ipairs(decoded.data) do
-		if
-			type(entry) == "table"
-			and Logic.isServerId(entry.id)
-			and Logic.isNumber(entry.playing)
-			and Logic.isNumber(entry.maxPlayers)
-			and entry.maxPlayers > 0
-		then
-			list[#list + 1] = {
-				id = entry.id,
-				playing = math.floor(entry.playing),
-				maxPlayers = math.floor(entry.maxPlayers),
-			}
-		end
-	end
-	local cursor = nil
-	if type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor ~= "" then
-		cursor = decoded.nextPageCursor
-	end
-	return list, cursor, nil
-end
-
--- Navštívené servery: nejnovější první, bez duplicit, jen platné a ne starší než ttl.
-function Logic.pruneVisited(visited, now, ttl, maxCount)
-	local valid = {}
-	if type(visited) == "table" then
-		for _, v in ipairs(visited) do
-			if
-				type(v) == "table"
-				and Logic.isServerId(v.id)
-				and Logic.isNumber(v.t)
-				and v.t <= now + 60
-				and now - v.t < ttl
-			then
-				valid[#valid + 1] = { id = v.id, t = v.t }
-			end
-		end
-	end
-	table.sort(valid, function(a, b)
-		return a.t > b.t
-	end)
-	local kept, seen = {}, {}
-	for _, v in ipairs(valid) do
-		if not seen[v.id] and #kept < maxCount then
-			seen[v.id] = true
-			kept[#kept + 1] = v
-		end
-	end
-	return kept
-end
-
-function Logic.addVisited(visited, id, now, ttl, maxCount)
-	local list = {}
-	if Logic.isServerId(id) then
-		list[1] = { id = id, t = now }
-	end
-	if type(visited) == "table" then
-		for _, v in ipairs(visited) do
-			list[#list + 1] = v
-		end
-	end
-	return Logic.pruneVisited(list, now, ttl, maxCount)
-end
-
-function Logic.visitedSet(visited)
-	local set = {}
-	for _, v in ipairs(visited) do
-		set[v.id] = true
-	end
-	return set
-end
-
-function Logic.pruneTimestamps(list, now, window)
-	local kept = {}
-	if type(list) == "table" then
-		for _, t in ipairs(list) do
-			if Logic.isNumber(t) and t <= now + 60 and now - t < window then
-				kept[#kept + 1] = t
-			end
-		end
-	end
-	table.sort(kept)
-	return kept
-end
-
--- 0 = pokus je povolený; jinak počet sekund, než se v okně uvolní místo.
-function Logic.rateLimitWait(log, now, window, maxCount)
-	local recent = Logic.pruneTimestamps(log, now, window)
-	if #recent < maxCount then
-		return 0
-	end
-	local pivot = recent[#recent - maxCount + 1]
-	return math.max(1, math.ceil(pivot + window - now))
-end
-
-function Logic.spacingWait(log, now, spacing)
-	local last = nil
-	if type(log) == "table" then
-		for _, t in ipairs(log) do
-			if Logic.isNumber(t) and t <= now + 60 and (last == nil or t > last) then
-				last = t
-			end
-		end
-	end
-	if last == nil then
-		return 0
-	end
-	local w = spacing - (now - last)
-	if w <= 0 then
-		return 0
-	end
-	return math.ceil(w)
-end
-
--- Rostoucí čekání po chybách: base, 2×base, 4×base… (±15 % náhodně), max maxSeconds.
-function Logic.backoffSeconds(failures, base, maxSeconds, jitter01)
-	local n = math.max(1, math.floor(failures))
-	local raw = base * (2 ^ (n - 1))
-	local j = 1 + (Logic.clamp(jitter01 or 0.5, 0, 1) - 0.5) * 0.3
-	return Logic.clamp(math.floor(raw * j + 0.5), base, maxSeconds)
-end
-
-function Logic.sortOrderFor(mode)
-	if mode == "emptier" then
-		return "Asc"
-	end
-	return "Desc"
-end
-
--- Vybere server: ne aktuální, ne nedávno navštívený, ne plný.
--- Přednost mají servery s aspoň 2 volnými místy (menší šance na "server je plný").
-function Logic.pickServer(servers, currentJobId, visitedSet, mode, randomInt, topCount)
-	local candidates = {}
-	for _, s in ipairs(servers) do
-		if s.id ~= currentJobId and not visitedSet[s.id] and s.playing < s.maxPlayers then
-			candidates[#candidates + 1] = s
-		end
-	end
-	if #candidates == 0 then
+-- "10M", "1.5b", "$250K", "1,200" -> number. nil if not an amount.
+function Core.parseAmount(text)
+	if type(text) == "number" then
+		if finite(text) and text >= 0 then return text end
 		return nil
 	end
-	local roomy = {}
-	for _, s in ipairs(candidates) do
-		if s.maxPlayers - s.playing >= 2 then
-			roomy[#roomy + 1] = s
-		end
-	end
-	if #roomy > 0 then
-		candidates = roomy
-	end
-	if mode == "fuller" or mode == "emptier" then
-		table.sort(candidates, function(a, b)
-			if a.playing ~= b.playing then
-				if mode == "fuller" then
-					return a.playing > b.playing
-				end
-				return a.playing < b.playing
-			end
-			return a.id < b.id
-		end)
-		return candidates[randomInt(math.min(#candidates, topCount))]
-	end
-	return candidates[randomInt(#candidates)]
+	local s = Core.stripRich(text):upper():gsub("[,%s_]", "")
+	s = s:gsub("^%$", "")
+	local num, suf = s:match("^([%d%.]+)(%a*)$")
+	if not num then return nil end
+	return applySuffix(num, suf)
 end
 
--- Enum.TeleportResult → co to znamená a jak dlouho počkat.
--- counts = započítat do chyb za sebou; retryAfter = nil → rostoucí čekání.
-Logic.TELEPORT_RESULTS = {
-	GameFull = { text = "server je plný", counts = true, retryAfter = 4 },
-	GameNotFound = { text = "server už neexistuje", counts = true, retryAfter = 4 },
-	GameEnded = { text = "server se mezitím ukončil", counts = true, retryAfter = 4 },
-	Unauthorized = { text = "Roblox teleport do tohoto serveru nepovolil", counts = true, retryAfter = 15 },
-	Flooded = { text = "Roblox brzdí teleporty (příliš mnoho požadavků)", counts = true, retryAfter = 90 },
-	IsTeleporting = { text = "teleport už probíhá", counts = false, retryAfter = 10 },
-	Failure = { text = "teleport selhal", counts = true, retryAfter = nil },
-}
-
-function Logic.describeTeleportResult(name)
-	local info = Logic.TELEPORT_RESULTS[name]
-	if info then
-		return info
-	end
-	return { text = "teleport selhal (" .. tostring(name) .. ")", counts = true, retryAfter = nil }
+-- "$1.5M/s", "+$12K/s", "1,234/s" -> per-second number. nil if the text has no rate.
+function Core.parseRate(text)
+	local s = Core.stripRich(text):upper():gsub("[,%s_]", "")
+	local num, suf = s:match("%$?([%d%.]+)(%a*)/S")
+	if not num then return nil end
+	return applySuffix(num, suf)
 end
 
-Logic.MODES = { random = true, fuller = true, emptier = true }
-Logic.PENDING_KINDS = { hop = true, rejoin = true, matchmaking = true }
-
-function Logic.defaultSettings(defaultDwell)
-	return {
-		schema = 1,
-		savedAt = 0,
-		rejoinerEnabled = false,
-		autoReload = true,
-		dwellSeconds = defaultDwell,
-		serverMode = "random",
-		window = { x = 0, y = 0, open = true },
-		fab = { x = 0, y = 0, placed = false },
-		visited = {},
-		hopLog = {},
-		stats = { confirmed = 0, failed = 0 },
-		-- volitelné: pendingHop, serverCache
-	}
-end
-
--- Cokoliv načteného ze souboru se ověří; neplatné hodnoty se nahradí výchozími.
-function Logic.sanitizeSettings(raw, now, limits)
-	local s = Logic.defaultSettings(limits.defaultDwell)
-	if type(raw) ~= "table" then
-		return s
-	end
-	if Logic.isNumber(raw.savedAt) then
-		s.savedAt = raw.savedAt
-	end
-	if type(raw.rejoinerEnabled) == "boolean" then
-		s.rejoinerEnabled = raw.rejoinerEnabled
-	end
-	if type(raw.autoReload) == "boolean" then
-		s.autoReload = raw.autoReload
-	end
-	if Logic.isNumber(raw.dwellSeconds) then
-		s.dwellSeconds = Logic.snapDwell(raw.dwellSeconds, limits.minDwell, limits.maxDwell)
-	end
-	if type(raw.serverMode) == "string" and Logic.MODES[raw.serverMode] then
-		s.serverMode = raw.serverMode
-	end
-	if type(raw.window) == "table" then
-		if Logic.isNumber(raw.window.x) then
-			s.window.x = Logic.clamp(math.floor(raw.window.x), -5000, 5000)
-		end
-		if Logic.isNumber(raw.window.y) then
-			s.window.y = Logic.clamp(math.floor(raw.window.y), -5000, 5000)
-		end
-		if type(raw.window.open) == "boolean" then
-			s.window.open = raw.window.open
-		end
-	end
-	if type(raw.fab) == "table" then
-		if Logic.isNumber(raw.fab.x) then
-			s.fab.x = Logic.clamp(math.floor(raw.fab.x), 0, 10000)
-		end
-		if Logic.isNumber(raw.fab.y) then
-			s.fab.y = Logic.clamp(math.floor(raw.fab.y), 0, 10000)
-		end
-		if type(raw.fab.placed) == "boolean" then
-			s.fab.placed = raw.fab.placed
-		end
-	end
-	s.visited = Logic.pruneVisited(raw.visited, now, limits.visitedTTL, limits.maxVisited)
-	s.hopLog = Logic.pruneTimestamps(raw.hopLog, now, limits.rateWindow)
-	if type(raw.stats) == "table" then
-		if Logic.isNumber(raw.stats.confirmed) then
-			s.stats.confirmed = math.max(0, math.floor(raw.stats.confirmed))
-		end
-		if Logic.isNumber(raw.stats.failed) then
-			s.stats.failed = math.max(0, math.floor(raw.stats.failed))
-		end
-	end
-	local p = raw.pendingHop
-	if
-		type(p) == "table"
-		and type(p.from) == "string"
-		and type(p.to) == "string"
-		and Logic.isNumber(p.t)
-		and Logic.PENDING_KINDS[p.kind]
-		and p.t <= now + 60
-		and now - p.t < limits.pendingMaxAge
-	then
-		s.pendingHop = { from = p.from, to = p.to, t = p.t, kind = p.kind }
-	end
-	local c = raw.serverCache
-	if
-		type(c) == "table"
-		and Logic.isNumber(c.t)
-		and c.t <= now + 60
-		and now - c.t < limits.serverCacheTTL
-		and (c.order == "Asc" or c.order == "Desc")
-	then
-		local list = Logic.parseServerPage({ data = c.list })
-		if list then
-			local cursor = nil
-			if type(c.cursor) == "string" and c.cursor ~= "" then
-				cursor = c.cursor
-			end
-			s.serverCache = { t = c.t, order = c.order, list = list, cursor = cursor }
-		end
-	end
+local function trimNum(x)
+	local s = string.format("%.2f", x)
+	s = s:gsub("0+$", ""):gsub("%.$", "")
 	return s
 end
 
-function Logic.longBracket(level)
-	local eq = string.rep("=", level)
-	return "[" .. eq .. "[", "]" .. eq .. "]"
+local UNITS = { { 1e21, "Sx" }, { 1e18, "Qi" }, { 1e15, "Qa" }, { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }
+function Core.formatAmount(n)
+	if not finite(n) then return "?" end
+	for _, u in ipairs(UNITS) do
+		if n >= u[1] then return "$" .. trimNum(n / u[1]) .. u[2] end
+	end
+	return "$" .. trimNum(n)
 end
 
--- Kód pro queue_on_teleport s celým jádrem uvnitř (když executor nemá soubory).
--- Nový řádek za otevírací závorkou Lua zahodí, takže s == source přesně.
-function Logic.buildEmbeddedLoader(source, carriedJson)
-	local open, close = Logic.longBracket(10)
-	if string.find(source, close, 1, true) then
-		return nil
+-- Plot sign text -> owner name or nil for an empty base.
+function Core.parseOwner(text)
+	local s = Core.stripRich(text)
+	if s == "" then return nil end
+	local l = s:lower()
+	if l:find("empty", 1, true) then return nil end
+	local o = s:match("^(.-)'s [Bb]ase") or s:match("^(.-)\226\128\153s [Bb]ase")
+	if o and o ~= "" then return o end
+	return s
+end
+
+function Core.split(s, sep)
+	local out = {}
+	if type(s) ~= "string" or s == "" then return out end
+	local pattern = "([^" .. sep .. "]+)"
+	for part in s:gmatch(pattern) do
+		local t = Core.trim(part)
+		if t ~= "" then table.insert(out, t) end
 	end
-	local parts = {
-		"local s=",
-		open,
-		"\n",
-		source,
-		close,
-		" local f,e=loadstring(s,'=CarTHub') if not f then warn('[CarTHub] '..tostring(e)) return end",
-		" local ok,err=pcall(f,s,'teleport'",
+	return out
+end
+
+function Core.splitList(s)
+	local out = {}
+	for _, v in ipairs(Core.split(s, ",")) do table.insert(out, v:lower()) end
+	return out
+end
+
+local function containsAny(hay, list)
+	for _, w in ipairs(list) do
+		if hay:find(w, 1, true) then return true end
+	end
+	return false
+end
+
+function Core.isGuid(s)
+	return type(s) == "string" and s:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
+end
+
+function Core.fmtId(n)
+	if type(n) == "string" then return n end
+	if not finite(n) then return "0" end
+	return string.format("%.0f", n)
+end
+
+function Core.joinLink(placeId, jobId)
+	return "https://www.roblox.com/games/start?placeId=" .. Core.fmtId(placeId) .. "&gameInstanceId=" .. tostring(jobId)
+end
+
+-- Raw filter settings (strings from the GUI) -> compiled filter.
+function Core.compileFilter(raw)
+	raw = raw or {}
+	return {
+		minGen = Core.parseAmount(raw.minGen) or 0,
+		maxGen = Core.parseAmount(raw.maxGen) or 0,
+		minPlayers = tonumber(raw.minPlayers) or 0,
+		maxPlayers = tonumber(raw.maxPlayers) or 99,
+		include = Core.splitList(raw.include),
+		exclude = Core.splitList(raw.exclude),
+		mutations = Core.splitList(raw.mutations),
+		rarities = Core.splitList(raw.rarities),
+		ignoreUnknown = raw.ignoreUnknown == true,
 	}
-	if carriedJson then
-		local open2, close2 = Logic.longBracket(11)
-		if string.find(carriedJson, close2, 1, true) then
-			return nil
-		end
-		parts[#parts + 1] = "," .. open2 .. "\n" .. carriedJson .. close2
+end
+
+function Core.matchFilter(item, f)
+	if type(item) ~= "table" or not finite(item.gen) then return false end
+	if item.gen < (f.minGen or 0) then return false end
+	if (f.maxGen or 0) > 0 and item.gen > f.maxGen then return false end
+	local name = type(item.name) == "string" and item.name:lower() or ""
+	if f.ignoreUnknown and (name == "" or name == "?" or name:find("unknown", 1, true)) then return false end
+	if #f.include > 0 and not containsAny(name, f.include) then return false end
+	if #f.exclude > 0 and containsAny(name, f.exclude) then return false end
+	if #f.mutations > 0 then
+		local m = type(item.mutation) == "string" and item.mutation:lower() or ""
+		if not containsAny(m, f.mutations) then return false end
 	end
-	parts[#parts + 1] = ") if not ok then warn('[CarTHub] '..tostring(err)) end"
-	return table.concat(parts)
+	if #f.rarities > 0 then
+		local r = type(item.rarity) == "string" and item.rarity:lower() or ""
+		if not containsAny(r, f.rarities) then return false end
+	end
+	return true
 end
 
--- Krátký kód pro queue_on_teleport: jádro se načte ze souboru ve workspace executoru.
-function Logic.buildFileLoader(path)
-	return "local ok,s=pcall(readfile,'"
-		.. path
-		.. "') if ok and type(s)=='string' and s~='' then"
-		.. " local f,e=loadstring(s,'=CarTHub') if not f then warn('[CarTHub] '..tostring(e)) return end"
-		.. " local ok2,err=pcall(f,s,'teleport') if not ok2 then warn('[CarTHub] '..tostring(err)) end"
-		.. " else warn('[CarTHub] soubor "
-		.. path
-		.. " nejde načíst') end"
+function Core.findMatches(items, f)
+	local out = {}
+	for _, it in ipairs(items or {}) do
+		if Core.matchFilter(it, f) then table.insert(out, it) end
+	end
+	table.sort(out, function(a, b) return a.gen > b.gen end)
+	return out
 end
---[[CARTHUB_LOGIC_END]]
+
+function Core.serverOk(players, f)
+	players = tonumber(players)
+	if not players then return false end
+	return players >= (f.minPlayers or 0) and players <= (f.maxPlayers or 99)
+end
+
+-- Server list entries -> candidates to hop to, best first.
+-- opts: currentJob, visited (jobId -> ts), minPlayers, maxPlayers, order ("most"|"least"|"random")
+function Core.serverCandidates(list, opts)
+	opts = opts or {}
+	local cur = type(opts.currentJob) == "string" and opts.currentJob:lower() or ""
+	local visited = opts.visited or {}
+	local out = {}
+	for _, s in ipairs(list or {}) do
+		if type(s) == "table" and Core.isGuid(s.id) then
+			local id = s.id:lower()
+			local playing = tonumber(s.playing) or 0
+			local maxP = tonumber(s.maxPlayers) or 0
+			if id ~= cur and not visited[id] and maxP > 0 and playing < maxP
+				and playing >= (opts.minPlayers or 0) and playing <= (opts.maxPlayers or 99) then
+				table.insert(out, { id = id, playing = playing, maxPlayers = maxP })
+			end
+		end
+	end
+	if opts.order == "least" then
+		table.sort(out, function(a, b) return a.playing < b.playing end)
+	else
+		table.sort(out, function(a, b) return a.playing > b.playing end)
+	end
+	return out
+end
+
+-- Drop entries older than ttl, then the oldest beyond maxCount. Returns remaining count.
+function Core.pruneTimes(map, now, ttl, maxCount)
+	local keep = {}
+	for k, t in pairs(map) do
+		if type(t) ~= "number" or now - t > ttl then
+			map[k] = nil
+		else
+			table.insert(keep, { k = k, t = t })
+		end
+	end
+	if maxCount and #keep > maxCount then
+		table.sort(keep, function(a, b) return a.t < b.t end)
+		for i = 1, #keep - maxCount do map[keep[i].k] = nil end
+		return maxCount
+	end
+	return #keep
+end
+
+local function cleanStr(v, max)
+	if type(v) ~= "string" then return nil end
+	v = Core.trim(v:gsub("%c", ""))
+	if v == "" then return nil end
+	return v:sub(1, max)
+end
+
+-- Relay feed entry -> validated finding or nil, reason.
+function Core.normalizeFinding(r)
+	if type(r) ~= "table" then return nil, "not a table" end
+	if not Core.isGuid(r.jobId) then return nil, "bad jobId" end
+	local gen = tonumber(r.gen)
+	if not finite(gen) or gen < 0 or gen > 1e24 then return nil, "bad gen" end
+	local players = tonumber(r.players) or -1
+	local maxP = tonumber(r.maxPlayers) or 0
+	if players < 0 or players > 100 or maxP < 0 or maxP > 100 then return nil, "bad players" end
+	local age = tonumber(r.ageMs) or 0
+	if not finite(age) or age < 0 then age = 0 end
+	return {
+		id = tonumber(r.id) or 0,
+		jobId = r.jobId:lower(),
+		gen = gen,
+		genText = cleanStr(r.genText, 32),
+		name = cleanStr(r.name, 64) or "?",
+		mutation = cleanStr(r.mutation, 32),
+		rarity = cleanStr(r.rarity, 32),
+		players = players,
+		maxPlayers = maxP,
+		ageMs = age,
+	}
+end
+
+----------------------------------------------------------------- scanner
+local function safeGet(inst, prop)
+	local ok, v = pcall(function() return inst[prop] end)
+	if ok then return v end
+	return nil
+end
+Core.safeGet = safeGet
+
+local function isA(inst, class)
+	local ok, r = pcall(function() return inst:IsA(class) end)
+	return ok and r == true
+end
+
+local function findPath(root, path)
+	local cur = root
+	for i = 1, #path do
+		if not cur then return nil end
+		cur = cur:FindFirstChild(path[i])
+	end
+	return cur
+end
+Core.findPath = findPath
+
+local function isRarityWord(text)
+	local l = text:lower()
+	for _, w in ipairs(GAME.RARITY_WORDS) do
+		if l == w then return true end
+	end
+	return false
+end
+
+-- Read every visible TextLabel under an overhead gui.
+function Core.readOverhead(gui, P)
+	local labels, texts = {}, {}
+	for _, d in ipairs(gui:GetDescendants()) do
+		if isA(d, "TextLabel") then
+			local txt = Core.stripRich(safeGet(d, "Text"))
+			if safeGet(d, "Visible") ~= false and txt ~= "" then
+				if labels[d.Name] == nil then labels[d.Name] = txt end
+				table.insert(texts, { name = d.Name, text = txt })
+			end
+		end
+	end
+	local genText = labels[P.LABEL_GEN]
+	local gen = genText and Core.parseRate(genText) or nil
+	if not gen then
+		genText = nil
+		for _, t in ipairs(texts) do
+			local v = Core.parseRate(t.text)
+			if v then gen, genText = v, t.text break end
+		end
+	end
+	local name = labels[P.LABEL_NAME]
+	if not name then
+		for _, t in ipairs(texts) do
+			if t.name ~= P.LABEL_RARITY and t.name ~= P.LABEL_MUTATION and t.name ~= P.LABEL_STOLEN
+				and not t.text:find("%$") and not t.text:find("%d") and not isRarityWord(t.text) then
+				name = t.text
+				break
+			end
+		end
+	end
+	return {
+		name = name,
+		gen = gen,
+		genText = genText,
+		rarity = labels[P.LABEL_RARITY],
+		mutation = labels[P.LABEL_MUTATION],
+		stolen = labels[P.LABEL_STOLEN] ~= nil,
+		labelCount = #texts,
+	}
+end
+
+function Core.hasRateLabel(gui)
+	for _, d in ipairs(gui:GetDescendants()) do
+		if isA(d, "TextLabel") and safeGet(d, "Visible") ~= false and Core.parseRate(safeGet(d, "Text")) then
+			return true
+		end
+	end
+	return false
+end
+
+function Core.readPlot(plot, ctx)
+	local P = ctx.paths
+	local sign = plot:FindFirstChild(P.PLOT_SIGN)
+	local mine, owner = false, nil
+	if sign then
+		local yb = sign:FindFirstChild(P.YOUR_BASE)
+		if yb and safeGet(yb, "Enabled") == true then mine = true end
+		local lbl = findPath(sign, P.SIGN_LABEL)
+		if lbl then owner = Core.parseOwner(safeGet(lbl, "Text")) end
+	end
+	if owner and ctx.localNames and ctx.localNames[owner:lower()] then mine = true end
+	return { owner = owner, mine = mine }
+end
+
+local function plotOf(inst, plotsFolder)
+	if not plotsFolder or not inst then return nil end
+	local cur, guard = inst, 0
+	while cur and guard < 64 do
+		local parent = cur.Parent
+		if parent == plotsFolder then return cur end
+		cur, guard = parent, guard + 1
+	end
+	return nil
+end
+
+local function ancestorNamed(inst, name, stopAt)
+	local cur, guard = inst, 0
+	while cur and cur ~= stopAt and guard < 64 do
+		if cur.Name == name then return cur end
+		cur, guard = cur.Parent, guard + 1
+	end
+	return nil
+end
+
+local function podiumOf(inst, P)
+	local cur, guard = inst, 0
+	while cur and guard < 64 do
+		local parent = cur.Parent
+		if parent and parent.Name == P.PODIUMS then return cur end
+		cur, guard = parent, guard + 1
+	end
+	return nil
+end
+
+-- ctx: workspace, paths, localNames (lowercase name -> true), includeOwn, includeConveyor
+function Core.scan(ctx)
+	local P = ctx.paths
+	local ws = ctx.workspace
+	local res = {
+		items = {}, plots = 0, plotsOwned = 0, overheads = 0, unparsed = 0, ignored = 0,
+		skippedOwn = 0, skippedConveyor = 0, known = 0, generic = 0, hasPlots = false,
+	}
+	local plotsFolder = ws:FindFirstChild(P.PLOTS)
+	res.hasPlots = plotsFolder ~= nil
+	local seen, plotInfo = {}, {}
+
+	local function infoFor(plot)
+		if not plot then return nil end
+		local i = plotInfo[plot]
+		if not i then
+			i = Core.readPlot(plot, ctx)
+			plotInfo[plot] = i
+		end
+		return i
+	end
+
+	local function add(gui, plot, podium, strategy)
+		if seen[gui] then return end
+		seen[gui] = true
+		res.overheads = res.overheads + 1
+		local o = Core.readOverhead(gui, P)
+		if not o.gen then res.unparsed = res.unparsed + 1 return end
+		if strategy == "generic" and o.labelCount < 2 then res.ignored = res.ignored + 1 return end
+		if not plot and not ctx.includeConveyor then res.skippedConveyor = res.skippedConveyor + 1 return end
+		local info = infoFor(plot)
+		if info and info.mine and not ctx.includeOwn then res.skippedOwn = res.skippedOwn + 1 return end
+		res[strategy] = res[strategy] + 1
+		table.insert(res.items, {
+			name = o.name or "?",
+			gen = o.gen,
+			genText = o.genText,
+			rarity = o.rarity,
+			mutation = o.mutation,
+			stolen = o.stolen,
+			owner = info and info.owner or nil,
+			mine = info and info.mine or false,
+			plot = plot and plot.Name or nil,
+			conveyor = plot == nil,
+			overhead = gui,
+			podium = podium,
+			strategy = strategy,
+		})
+	end
+
+	-- Strategy A: known path from public scripts.
+	if plotsFolder then
+		for _, plot in ipairs(plotsFolder:GetChildren()) do
+			res.plots = res.plots + 1
+			local info = infoFor(plot)
+			if info.owner then res.plotsOwned = res.plotsOwned + 1 end
+			local podiums = plot:FindFirstChild(P.PODIUMS)
+			if podiums then
+				for _, podium in ipairs(podiums:GetChildren()) do
+					local gui = findPath(podium, P.OVERHEAD_PATH)
+					if gui then add(gui, plot, podium, "known") end
+				end
+			end
+		end
+	end
+
+	-- Strategy B: any BillboardGui with a "$x/s" label (survives renamed paths).
+	local roots = {}
+	if plotsFolder then table.insert(roots, plotsFolder) end
+	for _, n in ipairs(P.EXTRA_ROOTS or {}) do
+		local r = ws:FindFirstChild(n)
+		if r then table.insert(roots, r) end
+	end
+	if ctx.includeConveyor then
+		local m = ws:FindFirstChild(P.MOVING)
+		if m then table.insert(roots, m) end
+	end
+	for _, root in ipairs(roots) do
+		for _, d in ipairs(root:GetDescendants()) do
+			if not seen[d] and isA(d, "BillboardGui") then
+				local adornee = safeGet(d, "Adornee")
+				local plot = plotOf(d, plotsFolder) or plotOf(adornee, plotsFolder)
+				local onSign = plot and ancestorNamed(d, P.PLOT_SIGN, plot)
+				if not onSign and Core.hasRateLabel(d) then
+					local podium = podiumOf(d, P) or (adornee and podiumOf(adornee, P)) or nil
+					add(d, plot, podium, "generic")
+				end
+			end
+		end
+	end
+
+	table.sort(res.items, function(a, b) return a.gen > b.gen end)
+	return res
+end
+
+if rawget(_G, "__WEXFINDER_TEST") then return Core end
 
 --------------------------------------------------------------------------------
--- 1) Počkat na načtení hry, služby
+-- Runtime (Roblox + executor)
 --------------------------------------------------------------------------------
-if not game:IsLoaded() then
-	game.Loaded:Wait()
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+if ENV.__WEXFINDER_RUNNING then
+	local api = ENV.__WEXFINDER_RUNNING
+	if type(api) == "table" and type(api.showGui) == "function" then pcall(api.showGui) end
+	return
 end
+-- Claim the slot before any yield: autoexec + queue_on_teleport may start two copies at once.
+ENV.__WEXFINDER_RUNNING = { starting = true }
+
+if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
-local TweenService = game:GetService("TweenService")
-local UserInputService = game:GetService("UserInputService")
+local UIS = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
 
-local LocalPlayer = Players.LocalPlayer
-while not LocalPlayer do
+local LP = Players.LocalPlayer
+while not LP do
 	task.wait(0.1)
-	LocalPlayer = Players.LocalPlayer
+	LP = Players.LocalPlayer
 end
 
---------------------------------------------------------------------------------
--- 2) Funkce executoru – zjišťují se za běhu, nic se nepředpokládá
---------------------------------------------------------------------------------
-local function firstFunction(...)
-	for i = 1, select("#", ...) do
-		local candidate = select(i, ...)
-		if type(candidate) == "function" then
-			return candidate
-		end
-	end
-	return nil
-end
-
-local Env = (type(getgenv) == "function" and getgenv()) or _G
-
-local Exec = {
-	queueOnTeleport = firstFunction(queue_on_teleport, queueonteleport),
-	request = firstFunction(request, http_request, (type(http) == "table" and http.request) or nil),
-	writefile = firstFunction(writefile),
-	readfile = firstFunction(readfile),
-	isfile = firstFunction(isfile),
-	isfolder = firstFunction(isfolder),
-	makefolder = firstFunction(makefolder),
-	gethui = firstFunction(gethui),
-	hasHttpGet = false,
-}
-do
-	local ok, method = pcall(function()
-		return game.HttpGet
-	end)
-	Exec.hasHttpGet = ok and type(method) == "function"
-end
-Exec.hasHttp = Exec.request ~= nil or Exec.hasHttpGet
-
---------------------------------------------------------------------------------
--- 3) Jen jedna instance CarTHubu
---------------------------------------------------------------------------------
-local function guiContainers()
-	local list = {}
-	if Exec.gethui then
-		local ok, hui = pcall(Exec.gethui)
-		if ok and typeof(hui) == "Instance" then
-			list[#list + 1] = hui
-		end
-	end
-	local okCore, core = pcall(function()
-		return game:GetService("CoreGui")
-	end)
-	if okCore and core then
-		list[#list + 1] = core
-	end
-	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	if playerGui then
-		list[#list + 1] = playerGui
-	end
-	return list
-end
-
-local function findExistingGuis()
-	local found = {}
-	for _, container in ipairs(guiContainers()) do
-		local ok, children = pcall(function()
-			return container:GetChildren()
-		end)
-		if ok then
-			for _, child in ipairs(children) do
-				if child:IsA("ScreenGui") and child:GetAttribute("CarTHubRoot") == true then
-					found[#found + 1] = child
-				end
-			end
-		end
-	end
-	return found
-end
-
-local previous = Env.__CarTHub
-if type(previous) == "table" and previous.alive == true then
-	if LAUNCH_MODE == "teleport" then
-		-- V tomto serveru už CarTHub běží (např. z auto-execute) – nic se nezdvojuje.
-		return
-	end
-	if type(previous.unload) == "function" then
-		pcall(previous.unload, "nahrazeno novým spuštěním", true)
-	end
-end
-for _, oldGui in ipairs(findExistingGuis()) do
-	if LAUNCH_MODE == "teleport" then
-		return
-	end
+if game.PlaceId ~= GAME.PLACE_ID and not CONFIG.ALLOW_OTHER_PLACES then
+	ENV.__WEXFINDER_RUNNING = nil
 	pcall(function()
-		oldGui:Destroy()
+		StarterGui:SetCore("SendNotification", { Title = "WexHub Finder", Text = "Tohle není Steal a Brainrot (PlaceId " .. Core.fmtId(game.PlaceId) .. ").", Duration = 6 })
 	end)
+	return
 end
 
-local Controller = { alive = true, version = VERSION }
-Env.__CarTHub = Controller
-
-local connections = {}
-local function connect(signal, handler)
-	local connection = signal:Connect(handler)
-	connections[#connections + 1] = connection
-	return connection
-end
-
-local unload -- (reason, keepRejoiner)
-local setRejoinerEnabled -- (enabled)
-local setWindowOpen -- (open, animate)
-
---------------------------------------------------------------------------------
--- 4) Záznam událostí (posledních pár řádků v GUI + konzole executoru)
---------------------------------------------------------------------------------
-local Log = { entries = {}, labels = {} }
-local LEVEL_COLORS = { info = "9AA0B4", ok = "22C55E", warn = "F59E0B", error = "F87171" }
-
-local function escapeRich(text)
-	local s = string.gsub(text, "&", "&amp;")
-	s = string.gsub(s, "<", "&lt;")
-	s = string.gsub(s, ">", "&gt;")
-	return s
-end
-
-local function clockText()
-	local d = os.date("*t")
-	return string.format("%02d:%02d:%02d", d.hour, d.min, d.sec)
-end
-
-function Log.render()
-	for i, label in ipairs(Log.labels) do
-		local entry = Log.entries[i]
-		if entry then
-			label.Text = string.format(
-				'<font color="#5C6275">%s</font>  <font color="#%s">%s</font>',
-				entry.time,
-				LEVEL_COLORS[entry.level] or LEVEL_COLORS.info,
-				escapeRich(entry.text)
-			)
-			label.Visible = true
-		else
-			label.Text = ""
-			label.Visible = false
-		end
-	end
-end
-
-local function log(level, text)
-	text = tostring(text)
-	table.insert(Log.entries, 1, { time = clockText(), level = level, text = text })
-	while #Log.entries > CONFIG.logLines do
-		table.remove(Log.entries)
-	end
-	print("[CarTHub] " .. text)
-	Log.render()
-end
-
---------------------------------------------------------------------------------
--- 5) Nastavení: ukládá se lokálně v zařízení (workspace executoru)
---------------------------------------------------------------------------------
-local Store = { available = false, path = nil, corePath = nil, coreSaved = false, dirty = false, problem = nil }
-
-if Exec.writefile and Exec.readfile and Exec.isfile then
-	Store.available = true
-	Store.path = CONFIG.settingsFallbackFile
-	Store.corePath = CONFIG.coreFallbackFile
-	if Exec.isfolder and Exec.makefolder then
-		local ok = pcall(function()
-			if not Exec.isfolder(CONFIG.folder) then
-				Exec.makefolder(CONFIG.folder)
-			end
-		end)
-		if ok then
-			Store.path = CONFIG.settingsFile
-			Store.corePath = CONFIG.coreFile
-		end
-	end
-else
-	Store.problem = "executor nemá writefile/readfile"
-end
-
-local function decodeJson(text)
-	local ok, decoded = pcall(function()
-		return HttpService:JSONDecode(text)
-	end)
-	if ok then
-		return decoded
+-------------------------------------------------- executor capabilities
+local function pick(...)
+	for i = 1, select("#", ...) do
+		local v = select(i, ...)
+		if type(v) == "function" then return v end
 	end
 	return nil
 end
-
-local function readSettingsFile()
-	if not Store.available then
-		return nil
-	end
-	local okExists, exists = pcall(Exec.isfile, Store.path)
-	if not okExists or not exists then
-		return nil
-	end
-	local okRead, content = pcall(Exec.readfile, Store.path)
-	if not okRead or type(content) ~= "string" or content == "" then
-		return nil
-	end
-	local decoded = decodeJson(content)
-	if decoded == nil then
-		Store.problem = "soubor nastavení byl poškozený – použity výchozí hodnoty"
-	end
-	return decoded
+local function field(t, k)
+	if type(t) == "table" then return t[k] end
+	return nil
 end
 
-local rawSettings = readSettingsFile()
-if rawSettings == nil and CARRIED_STATE then
-	rawSettings = decodeJson(CARRIED_STATE)
-end
-local Settings = Logic.sanitizeSettings(rawSettings, os.time(), CONFIG)
-
-local function saveSettingsNow()
-	Store.dirty = false
-	if not Store.available then
-		return false
-	end
-	Settings.savedAt = os.time()
-	local okEncode, encoded = pcall(function()
-		return HttpService:JSONEncode(Settings)
-	end)
-	if not okEncode then
-		Store.problem = "nastavení nejde převést na JSON"
-		return false
-	end
-	local okWrite, writeError = pcall(Exec.writefile, Store.path, encoded)
-	if not okWrite then
-		Store.problem = "zápis nastavení selhal: " .. tostring(writeError)
-		return false
-	end
-	return true
-end
-
-local function markDirty()
-	Store.dirty = true
-end
-
--- Jádro se uloží do workspace, aby ho fronta po teleportu načetla krátkým kódem.
-local function saveCoreFile()
-	if not (Store.available and SELF_SOURCE) then
-		return false
-	end
-	local ok = pcall(Exec.writefile, Store.corePath, SELF_SOURCE)
-	Store.coreSaved = ok
-	return ok
-end
-
---------------------------------------------------------------------------------
--- 6) Vzhled a stavební prvky GUI
---------------------------------------------------------------------------------
-local THEME = {
-	bg = Color3.fromRGB(10, 11, 15),
-	bgTop = Color3.fromRGB(23, 25, 34),
-	panel = Color3.fromRGB(19, 21, 28),
-	panelHi = Color3.fromRGB(30, 33, 43),
-	panelHover = Color3.fromRGB(40, 44, 57),
-	panelPress = Color3.fromRGB(24, 26, 34),
-	inset = Color3.fromRGB(13, 14, 19),
-	stroke = Color3.fromRGB(44, 48, 62),
-	text = Color3.fromRGB(236, 238, 245),
-	muted = Color3.fromRGB(150, 156, 174),
-	faint = Color3.fromRGB(98, 104, 122),
-	accentA = Color3.fromRGB(34, 211, 238),
-	accentB = Color3.fromRGB(139, 92, 246),
-	good = Color3.fromRGB(34, 197, 94),
-	warn = Color3.fromRGB(245, 158, 11),
-	bad = Color3.fromRGB(248, 113, 113),
-	off = Color3.fromRGB(56, 60, 76),
-	white = Color3.fromRGB(255, 255, 255),
-	gradientIdle = Color3.fromRGB(222, 222, 222),
-	gradientHover = Color3.fromRGB(255, 255, 255),
-	gradientPress = Color3.fromRGB(186, 186, 186),
+local REQUEST = pick(field(syn, "request"), field(http, "request"), http_request, field(fluxus, "request"), request)
+local QUEUE = pick(field(syn, "queue_on_teleport"), queue_on_teleport, queueonteleport)
+local CLIP = pick(setclipboard, toclipboard, field(Clipboard, "set"))
+local WS_CONNECT = pick(field(WebSocket, "connect"), field(field(syn, "websocket"), "connect"))
+local HUI = pick(gethui, get_hidden_gui)
+local FS = {
+	write = pick(writefile), read = pick(readfile), isfile = pick(isfile),
+	makefolder = pick(makefolder), isfolder = pick(isfolder),
 }
 
-local FONT = {
-	regular = Enum.Font.BuilderSans,
-	medium = Enum.Font.BuilderSansMedium,
-	bold = Enum.Font.BuilderSansBold,
-	heavy = Enum.Font.BuilderSansExtraBold,
-	mono = Enum.Font.RobotoMono,
-}
-
-local function tween(instance, duration, goal, style, direction)
-	local info = TweenInfo.new(duration, style or Enum.EasingStyle.Quad, direction or Enum.EasingDirection.Out)
-	local tweenObject = TweenService:Create(instance, info, goal)
-	tweenObject:Play()
-	return tweenObject
+local function yn(v) return v and "ano" or "ne" end
+local function execName()
+	if type(identifyexecutor) == "function" then
+		local ok, n, v = pcall(identifyexecutor)
+		if ok and n then return tostring(n) .. (v and (" " .. tostring(v)) or "") end
+	end
+	return "?"
 end
 
-local function addCorner(parent, radius)
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = radius
-	corner.Parent = parent
-	return corner
+-------------------------------------------------- small helpers
+local Conns = {}
+local function connect(sig, fn)
+	local c = sig:Connect(fn)
+	table.insert(Conns, c)
+	return c
 end
 
-local function addStroke(parent, color, thickness, transparency)
-	local stroke = Instance.new("UIStroke")
-	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-	stroke.Color = color
-	stroke.Thickness = thickness
-	stroke.Transparency = transparency or 0
-	stroke.Parent = parent
-	return stroke
+local function jencode(t)
+	local ok, v = pcall(function() return HttpService:JSONEncode(t) end)
+	if ok then return v end
+	return nil
+end
+local function jdecode(s)
+	if type(s) ~= "string" or s == "" then return nil end
+	local ok, v = pcall(function() return HttpService:JSONDecode(s) end)
+	if ok then return v end
+	return nil
+end
+local function urlEncode(s)
+	local ok, v = pcall(function() return HttpService:UrlEncode(s) end)
+	if ok and v then return v end
+	return (tostring(s):gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+local function clamp(x, a, b)
+	if x < a then return a end
+	if x > b then return b end
+	return x
+end
+local function clip(s)
+	if not CLIP then return false end
+	return (pcall(CLIP, s))
 end
 
-local function addGradient(parent, colorA, colorB, rotation)
-	local gradient = Instance.new("UIGradient")
-	gradient.Color = ColorSequence.new(colorA, colorB)
-	gradient.Rotation = rotation or 0
-	gradient.Parent = parent
-	return gradient
+local Log = { lines = {} }
+local function log(msg)
+	local line = os.date("%H:%M:%S") .. "  " .. tostring(msg)
+	table.insert(Log.lines, line)
+	if #Log.lines > 80 then table.remove(Log.lines, 1) end
+	print("[WexFinder] " .. tostring(msg))
+	Log.dirty = true
 end
 
-local function addPadding(parent, top, right, bottom, left)
-	local padding = Instance.new("UIPadding")
-	padding.PaddingTop = UDim.new(0, top)
-	padding.PaddingRight = UDim.new(0, right)
-	padding.PaddingBottom = UDim.new(0, bottom)
-	padding.PaddingLeft = UDim.new(0, left)
-	padding.Parent = parent
-	return padding
+local function http(opts)
+	opts.Method = opts.Method or "GET"
+	if REQUEST then
+		local ok, res = pcall(REQUEST, opts)
+		if ok and type(res) == "table" then return res.Body, tonumber(res.StatusCode) or 0 end
+		if not ok then return nil, 0, tostring(res) end
+	end
+	if opts.Method == "GET" then
+		local ok, body = pcall(function() return game:HttpGet(opts.Url) end)
+		if ok then return body, 200 end
+		return nil, 0, tostring(body)
+	end
+	return nil, 0, "executor nemá request()"
 end
 
-local function addList(parent, direction, gap)
-	local layout = Instance.new("UIListLayout")
-	layout.FillDirection = direction
-	layout.Padding = UDim.new(0, gap)
-	layout.SortOrder = Enum.SortOrder.LayoutOrder
-	layout.Parent = parent
-	return layout
+-------------------------------------------------- storage
+local Store = {}
+function Store.ok() return FS.write ~= nil and FS.read ~= nil and FS.isfile ~= nil end
+function Store.path(n) return CONFIG.DATA_DIR .. "/" .. n end
+function Store.ensure()
+	if FS.makefolder and FS.isfolder then
+		pcall(function()
+			if not FS.isfolder(CONFIG.DATA_DIR) then FS.makefolder(CONFIG.DATA_DIR) end
+		end)
+	end
 end
-
-local function newFrame(o)
-	local frame = Instance.new("Frame")
-	frame.Name = o.name
-	frame.BorderSizePixel = 0
-	frame.BackgroundColor3 = o.color or THEME.panel
-	frame.BackgroundTransparency = o.transparency or 0
-	frame.Size = o.size or UDim2.new(1, 0, 1, 0)
-	if o.position then
-		frame.Position = o.position
-	end
-	if o.anchor then
-		frame.AnchorPoint = o.anchor
-	end
-	if o.order then
-		frame.LayoutOrder = o.order
-	end
-	if o.autoY then
-		frame.AutomaticSize = Enum.AutomaticSize.Y
-	end
-	if o.zIndex then
-		frame.ZIndex = o.zIndex
-	end
-	frame.Parent = o.parent
-	return frame
-end
-
-local function newLabel(o)
-	local label = Instance.new("TextLabel")
-	label.Name = o.name
-	label.BackgroundTransparency = 1
-	label.BorderSizePixel = 0
-	label.Text = o.text or ""
-	label.Font = o.font or FONT.regular
-	label.TextSize = o.textSize or 14
-	label.TextColor3 = o.color or THEME.text
-	label.TextXAlignment = o.xAlign or Enum.TextXAlignment.Left
-	label.TextYAlignment = o.yAlign or Enum.TextYAlignment.Center
-	label.TextWrapped = o.wrap == true
-	label.RichText = o.rich == true
-	if o.truncate then
-		label.TextTruncate = Enum.TextTruncate.AtEnd
-	end
-	label.Size = o.size or UDim2.new(1, 0, 0, 18)
-	if o.position then
-		label.Position = o.position
-	end
-	if o.anchor then
-		label.AnchorPoint = o.anchor
-	end
-	if o.order then
-		label.LayoutOrder = o.order
-	end
-	if o.autoY then
-		label.AutomaticSize = Enum.AutomaticSize.Y
-	end
-	if o.zIndex then
-		label.ZIndex = o.zIndex
-	end
-	label.Parent = o.parent
-	return label
-end
-
-local function newButton(o)
-	local button = Instance.new("TextButton")
-	button.Name = o.name
-	button.AutoButtonColor = false
-	button.BorderSizePixel = 0
-	button.BackgroundColor3 = o.color or THEME.panelHi
-	button.BackgroundTransparency = o.transparency or 0
-	button.Text = o.text or ""
-	button.Font = o.font or FONT.bold
-	button.TextSize = o.textSize or 14
-	button.TextColor3 = o.textColor or THEME.text
-	button.Size = o.size or UDim2.new(1, 0, 0, 40)
-	if o.position then
-		button.Position = o.position
-	end
-	if o.anchor then
-		button.AnchorPoint = o.anchor
-	end
-	if o.order then
-		button.LayoutOrder = o.order
-	end
-	button.Parent = o.parent
-	return button
-end
-
--- Odezva tlačítek (myš i dotyk): barva se tweenuje na prvku `target`.
-local function bindFeedback(button, target, normal, hover, pressed, isEnabled)
-	local function enabled()
-		return isEnabled == nil or isEnabled()
-	end
-	connect(button.MouseEnter, function()
-		if enabled() then
-			tween(target, 0.12, { BackgroundColor3 = hover })
-		end
+function Store.load(n)
+	if not Store.ok() then return nil end
+	local ok, data = pcall(function()
+		local p = Store.path(n)
+		if not FS.isfile(p) then return nil end
+		return jdecode(FS.read(p))
 	end)
-	connect(button.MouseLeave, function()
-		tween(target, 0.15, { BackgroundColor3 = normal })
-	end)
-	connect(button.MouseButton1Down, function()
-		if enabled() then
-			tween(target, 0.06, { BackgroundColor3 = pressed })
-		end
-	end)
-	connect(button.MouseButton1Up, function()
-		tween(target, 0.15, { BackgroundColor3 = normal })
-	end)
+	if ok and type(data) == "table" then return data end
+	return nil
+end
+function Store.save(n, t)
+	if not Store.ok() then return false end
+	Store.ensure()
+	local s = jencode(t)
+	if not s then return false end
+	return (pcall(FS.write, Store.path(n), s))
+end
+function Store.writeText(n, text)
+	if not Store.ok() then return false end
+	Store.ensure()
+	return (pcall(FS.write, Store.path(n), text))
 end
 
--- Tlačítko s barevným přechodem: přechod je na podkladu, text zůstává bílý.
-local function newPrimaryButton(o)
-	local button = newButton({
-		name = o.name,
-		parent = o.parent,
-		size = o.size,
-		position = o.position,
-		transparency = 1,
-		text = "",
-	})
-	local fill = newFrame({ name = "Fill", parent = button, color = THEME.gradientIdle, zIndex = 1 })
-	addCorner(fill, UDim.new(0, 10))
-	addGradient(fill, THEME.accentA, THEME.accentB, 0)
-	local label = newLabel({
-		name = "Label",
-		parent = button,
-		text = o.text,
-		size = UDim2.new(1, 0, 1, 0),
-		font = FONT.bold,
-		textSize = 15,
-		color = THEME.white,
-		xAlign = Enum.TextXAlignment.Center,
-		zIndex = 2,
-	})
-	return button, fill, label
-end
-
--- Přepínač ON/OFF. onRequest(nováHodnota) rozhodne, jestli se přepne (zavolá set).
-local function newToggle(parent, initial, onRequest)
-	local track = newButton({
-		name = "Toggle",
-		parent = parent,
-		size = UDim2.fromOffset(54, 30),
-		position = UDim2.new(1, 0, 0.5, 0),
-		anchor = Vector2.new(1, 0.5),
-		color = THEME.off,
-	})
-	addCorner(track, UDim.new(1, 0))
-	local glow = addGradient(track, THEME.accentA, THEME.accentB, 0)
-	local knob = newFrame({
-		name = "Knob",
-		parent = track,
-		size = UDim2.fromOffset(24, 24),
-		position = UDim2.new(0, 3, 0.5, 0),
-		anchor = Vector2.new(0, 0.5),
-		color = Color3.fromRGB(246, 247, 251),
-	})
-	addCorner(knob, UDim.new(1, 0))
-	local state = { value = initial == true, enabled = true }
-	local function render(animate)
-		local knobPosition = state.value and UDim2.new(1, -27, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
-		local trackColor = state.value and THEME.white or THEME.off
-		glow.Enabled = state.value
-		track.BackgroundTransparency = state.enabled and 0 or 0.6
-		knob.BackgroundTransparency = state.enabled and 0 or 0.5
-		if animate then
-			tween(knob, 0.2, { Position = knobPosition })
-			tween(track, 0.2, { BackgroundColor3 = trackColor })
-		else
-			knob.Position = knobPosition
-			track.BackgroundColor3 = trackColor
-		end
-	end
-	render(false)
-	connect(track.Activated, function()
-		if state.enabled then
-			onRequest(not state.value)
-		end
-	end)
-	return {
-		set = function(value, animate)
-			state.value = value == true
-			render(animate == true)
-		end,
-		get = function()
-			return state.value
-		end,
-		setEnabled = function(enabled)
-			state.enabled = enabled == true
-			render(false)
-		end,
-	}
-end
-
--- Krokovač hodnoty: [-] hodnota [+]
-local function newStepper(parent, onStep)
-	local holder = newFrame({
-		name = "Stepper",
-		parent = parent,
-		size = UDim2.fromOffset(136, 36),
-		position = UDim2.new(1, 0, 0.5, 0),
-		anchor = Vector2.new(1, 0.5),
-		color = THEME.inset,
-	})
-	addCorner(holder, UDim.new(0, 10))
-	local minus = newButton({ name = "Minus", parent = holder, text = "-", size = UDim2.fromOffset(36, 36), textSize = 20 })
-	addCorner(minus, UDim.new(0, 10))
-	bindFeedback(minus, minus, THEME.panelHi, THEME.panelHover, THEME.panelPress)
-	local plus = newButton({
-		name = "Plus",
-		parent = holder,
-		text = "+",
-		size = UDim2.fromOffset(36, 36),
-		position = UDim2.new(1, -36, 0, 0),
-		textSize = 20,
-	})
-	addCorner(plus, UDim.new(0, 10))
-	bindFeedback(plus, plus, THEME.panelHi, THEME.panelHover, THEME.panelPress)
-	local value = newLabel({
-		name = "Value",
-		parent = holder,
-		size = UDim2.new(1, -72, 1, 0),
-		position = UDim2.fromOffset(36, 0),
-		font = FONT.bold,
-		textSize = 14,
-		xAlign = Enum.TextXAlignment.Center,
-	})
-	connect(minus.Activated, function()
-		onStep(-1)
-	end)
-	connect(plus.Activated, function()
-		onStep(1)
-	end)
-	return {
-		setText = function(text)
-			value.Text = text
-		end,
-	}
-end
-
--- Přepínač mezi několika možnostmi (segmenty).
-local function newSegmented(parent, order, options, initialKey, onSelect)
-	local holder = newFrame({ name = "Segmented", parent = parent, size = UDim2.new(1, 0, 0, 38), color = THEME.inset, order = order })
-	addCorner(holder, UDim.new(0, 10))
-	addPadding(holder, 3, 3, 3, 3)
-	addList(holder, Enum.FillDirection.Horizontal, 3)
-	local buttons = {}
-	local state = { selected = initialKey }
-	local function render(animate)
-		for _, option in ipairs(options) do
-			local button = buttons[option.key]
-			local on = option.key == state.selected
-			local goal = {
-				BackgroundTransparency = on and 0 or 1,
-				TextColor3 = on and THEME.text or THEME.muted,
-			}
-			if animate then
-				tween(button, 0.15, goal)
+local function deepMerge(dst, src)
+	if type(src) ~= "table" then return dst end
+	for k, v in pairs(src) do
+		if type(v) == "table" and type(dst[k]) == "table" then
+			if next(dst[k]) == nil then
+				dst[k] = v -- empty default = free-form map (visited, tried): take it whole
 			else
-				button.BackgroundTransparency = goal.BackgroundTransparency
-				button.TextColor3 = goal.TextColor3
+				deepMerge(dst[k], v)
+			end
+		elseif dst[k] ~= nil and type(v) == type(dst[k]) then
+			dst[k] = v
+		end
+	end
+	return dst
+end
+
+local Settings = {
+	filter = {
+		minGen = "10M", maxGen = "", minPlayers = 0, maxPlayers = 8,
+		include = "", exclude = "", mutations = "", rarities = "", ignoreUnknown = false,
+	},
+	includeOwn = false,
+	includeConveyor = false,
+	order = "most",      -- most | least | random
+	hopDelay = 1.0,
+	relayUrl = "",
+	relayToken = "",
+	webhookUrl = "",
+	webhookMin = "10M",
+	reportMin = "1M",
+	autoJoin = true,
+	joinMaxAge = 45,
+	espOnFound = true,
+	notify = true,
+}
+deepMerge(Settings, Store.load("settings.json"))
+local Filter = Core.compileFilter(Settings.filter)
+
+local function saveSettings()
+	Filter = Core.compileFilter(Settings.filter)
+	Store.save("settings.json", Settings)
+end
+
+local State = {
+	mode = "idle", updatedAt = 0, placeId = "0",
+	visited = {}, tried = {},
+	pending = "", joinTarget = { jobId = "", name = "", gen = 0 },
+	stats = { scanned = 0, hops = 0, found = 0, reported = 0 },
+}
+deepMerge(State, Store.load("state.json"))
+local nowT = os.time()
+Core.pruneTimes(State.visited, nowT, CONFIG.VISITED_TTL, CONFIG.VISITED_MAX)
+Core.pruneTimes(State.tried, nowT, CONFIG.TRIED_TTL, 500)
+
+local function saveState()
+	State.updatedAt = os.time()
+	State.placeId = Core.fmtId(game.PlaceId)
+	Store.save("state.json", State)
+end
+
+local localNames = {}
+localNames[LP.Name:lower()] = true
+if type(LP.DisplayName) == "string" then localNames[LP.DisplayName:lower()] = true end
+
+-------------------------------------------------- runtime state
+local Runtime = {
+	alive = true, mode = "idle", sub = "idle", arrivedDone = false, paused = false,
+	lastScan = nil, found = nil, lastCandidate = nil, relayState = "-",
+}
+
+local resume = State.mode ~= "idle"
+	and (os.time() - (tonumber(State.updatedAt) or 0)) <= CONFIG.RESUME_WINDOW
+	and tostring(State.placeId) == Core.fmtId(game.PlaceId)
+Runtime.mode = resume and State.mode or "idle"
+if not resume then State.mode = "idle" end
+
+local Gui = {}       -- filled below
+local refresh        -- forward declaration: GUI refresh
+
+local function setMode(m)
+	Runtime.mode = m
+	Runtime.arrivedDone = false
+	Runtime.paused = false
+	Runtime.sub = (m == "idle") and "idle" or "start"
+	State.mode = m
+	saveState()
+	if refresh then refresh() end
+end
+
+local function notify(title, text)
+	if not Settings.notify then return end
+	pcall(function() StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 7 }) end)
+end
+
+-------------------------------------------------- reload after teleport
+local function reloadCode()
+	if CONFIG.SCRIPT_URL ~= "" then
+		return string.format("loadstring(game:HttpGet(%q))()", CONFIG.SCRIPT_URL)
+	end
+	return string.format("if isfile and isfile(%q) then loadstring(readfile(%q))() end", CONFIG.SCRIPT_FILE, CONFIG.SCRIPT_FILE)
+end
+
+local function canAutoContinue()
+	if not QUEUE then return false end
+	if CONFIG.SCRIPT_URL ~= "" then return true end
+	if not FS.isfile then return false end
+	local ok, r = pcall(FS.isfile, CONFIG.SCRIPT_FILE)
+	return ok and r == true
+end
+
+local function queueReload()
+	if QUEUE then pcall(QUEUE, reloadCode()) end
+end
+
+-------------------------------------------------- server list pool
+local Pool = { byId = {}, list = {}, cursor = nil, pages = 0, backoff = 0, backoffUntil = 0 }
+
+function Pool.fetch()
+	if os.clock() < Pool.backoffUntil then return false, "429 (čekám)" end
+	if Pool.pages >= CONFIG.SERVER_PAGES or (Pool.pages > 0 and not Pool.cursor) then
+		Pool.byId, Pool.list, Pool.cursor, Pool.pages = {}, {}, nil, 0
+	end
+	local sortOrder = (Settings.order == "least") and "Asc" or "Desc"
+	local url = "https://games.roblox.com/v1/games/" .. Core.fmtId(game.PlaceId)
+		.. "/servers/Public?sortOrder=" .. sortOrder .. "&limit=100&excludeFullGames=true"
+	if Pool.cursor then url = url .. "&cursor=" .. urlEncode(Pool.cursor) end
+	local body, status, err = http({ Url = url, Method = "GET" })
+	if status == 429 then
+		Pool.backoff = (Pool.backoff > 0) and math.min(Pool.backoff * 2, 60) or 4
+		Pool.backoffUntil = os.clock() + Pool.backoff
+		return false, "429"
+	end
+	local data = jdecode(body)
+	if type(data) ~= "table" or type(data.data) ~= "table" then
+		return false, "server list HTTP " .. tostring(status) .. (err and (" " .. err) or "")
+	end
+	Pool.backoff = 0
+	Pool.cursor = (type(data.nextPageCursor) == "string" and data.nextPageCursor ~= "") and data.nextPageCursor or nil
+	Pool.pages = Pool.pages + 1
+	local added = 0
+	for _, s in ipairs(data.data) do
+		if type(s) == "table" and Core.isGuid(s.id) then
+			local id = s.id:lower()
+			local e = Pool.byId[id]
+			if e then
+				e.playing, e.maxPlayers = s.playing, s.maxPlayers
+			else
+				e = { id = id, playing = s.playing, maxPlayers = s.maxPlayers }
+				Pool.byId[id] = e
+				table.insert(Pool.list, e)
+				added = added + 1
 			end
 		end
 	end
-	for index, option in ipairs(options) do
-		local button = newButton({
-			name = option.key,
-			parent = holder,
-			text = option.label,
-			size = UDim2.new(1 / #options, -2, 1, 0),
-			color = THEME.panelHi,
-			textSize = 13,
-			font = FONT.medium,
-			order = index,
+	return true, added
+end
+
+function Pool.next()
+	local function cands()
+		return Core.serverCandidates(Pool.list, {
+			currentJob = game.JobId, visited = State.visited,
+			minPlayers = Filter.minPlayers, maxPlayers = Filter.maxPlayers, order = Settings.order,
 		})
-		addCorner(button, UDim.new(0, 8))
-		buttons[option.key] = button
-		connect(button.Activated, function()
-			if state.selected ~= option.key then
-				state.selected = option.key
-				render(true)
-				onSelect(option.key, option.label)
-			end
-		end)
 	end
-	render(false)
-	return {
-		set = function(key)
-			state.selected = key
-			render(false)
-		end,
-	}
-end
-
---------------------------------------------------------------------------------
--- 7) Hlavní okno
---------------------------------------------------------------------------------
-local UI = {}
-
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "CarTHub"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.DisplayOrder = 1000
-screenGui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
-screenGui:SetAttribute("CarTHubRoot", true)
-screenGui:SetAttribute("CarTHubVersion", VERSION)
-
-local function isAlive()
-	return Controller.alive and screenGui.Parent ~= nil
-end
-
-local main = newFrame({
-	name = "Main",
-	parent = screenGui,
-	size = UDim2.fromOffset(CONFIG.baseWidth, CONFIG.baseHeight),
-	position = UDim2.new(0.5, Settings.window.x, 0.5, Settings.window.y),
-	anchor = Vector2.new(0.5, 0.5),
-	color = THEME.white,
-})
-main.Active = true
-addCorner(main, UDim.new(0, 16))
-addGradient(main, THEME.bgTop, THEME.bg, 90)
-local mainStroke = addStroke(main, THEME.white, 1.2, 0.45)
-addGradient(mainStroke, THEME.accentA, THEME.accentB, 30)
-local mainScale = Instance.new("UIScale")
-mainScale.Parent = main
-
--- Horní lišta – za ni se okno posouvá
-local titleBar = newFrame({ name = "TitleBar", parent = main, size = UDim2.new(1, 0, 0, 56), transparency = 1 })
-titleBar.Active = true
-
-local logo = newFrame({
-	name = "Logo",
-	parent = titleBar,
-	size = UDim2.fromOffset(34, 34),
-	position = UDim2.new(0, 16, 0.5, 0),
-	anchor = Vector2.new(0, 0.5),
-	color = THEME.white,
-})
-addCorner(logo, UDim.new(0, 10))
-addGradient(logo, THEME.accentA, THEME.accentB, 45)
-newLabel({
-	name = "Glyph",
-	parent = logo,
-	text = "C",
-	size = UDim2.new(1, 0, 1, 0),
-	font = FONT.heavy,
-	textSize = 20,
-	color = THEME.white,
-	xAlign = Enum.TextXAlignment.Center,
-})
-
-local titleLabel = newLabel({
-	name = "Title",
-	parent = titleBar,
-	text = "CarTHub",
-	position = UDim2.fromOffset(60, 10),
-	size = UDim2.new(1, -112, 0, 22),
-	font = FONT.heavy,
-	textSize = 20,
-	color = THEME.white,
-})
-addGradient(titleLabel, THEME.white, Color3.fromRGB(196, 181, 253), 0)
-newLabel({
-	name = "Subtitle",
-	parent = titleBar,
-	text = "Server Rejoiner  ·  " .. TARGET_GAME.name,
-	position = UDim2.fromOffset(60, 32),
-	size = UDim2.new(1, -112, 0, 14),
-	textSize = 12,
-	color = THEME.muted,
-	truncate = true,
-})
-
-local closeButton = newButton({
-	name = "Close",
-	parent = titleBar,
-	text = "×",
-	size = UDim2.fromOffset(34, 34),
-	position = UDim2.new(1, -16, 0.5, 0),
-	anchor = Vector2.new(1, 0.5),
-	textSize = 24,
-	font = FONT.medium,
-	textColor = THEME.muted,
-})
-addCorner(closeButton, UDim.new(0, 10))
-bindFeedback(closeButton, closeButton, THEME.panelHi, THEME.panelHover, THEME.panelPress)
-
-local divider = newFrame({
-	name = "Divider",
-	parent = main,
-	size = UDim2.new(1, -32, 0, 1),
-	position = UDim2.fromOffset(16, 56),
-	color = THEME.white,
-})
-local dividerGradient = addGradient(divider, THEME.accentA, THEME.accentB, 0)
-dividerGradient.Transparency = NumberSequence.new({
-	NumberSequenceKeypoint.new(0, 1),
-	NumberSequenceKeypoint.new(0.5, 0.35),
-	NumberSequenceKeypoint.new(1, 1),
-})
-
--- Posuvný obsah okna (na nízkých displejích se dá rolovat)
-local body = Instance.new("ScrollingFrame")
-body.Name = "Body"
-body.BackgroundTransparency = 1
-body.BorderSizePixel = 0
-body.Position = UDim2.fromOffset(0, 57)
-body.Size = UDim2.new(1, 0, 1, -57)
-body.CanvasSize = UDim2.new(0, 0, 0, 0)
-body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-body.ScrollingDirection = Enum.ScrollingDirection.Y
-body.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
-body.ScrollBarThickness = 3
-body.ScrollBarImageColor3 = THEME.accentB
-body.ScrollBarImageTransparency = 0.35
-body.Parent = main
-addPadding(body, 12, 16, 16, 16)
-addList(body, Enum.FillDirection.Vertical, 10)
-
-local function newCard(name, order, heading)
-	local card = newFrame({ name = name, parent = body, size = UDim2.new(1, 0, 0, 0), order = order, autoY = true })
-	addCorner(card, UDim.new(0, 12))
-	addStroke(card, THEME.stroke, 1, 0.25)
-	addPadding(card, 12, 14, 14, 14)
-	addList(card, Enum.FillDirection.Vertical, 8)
-	newLabel({
-		name = "Heading",
-		parent = card,
-		text = heading,
-		order = 0,
-		size = UDim2.new(1, 0, 0, 14),
-		font = FONT.bold,
-		textSize = 12,
-		color = THEME.faint,
-	})
-	return card
-end
-
--- Karta 1: SERVER REJOINER (nejdůležitější, proto nahoře)
-local rejoinCard = newCard("RejoinerCard", 1, "SERVER REJOINER")
-local toggleRow = newFrame({ name = "ToggleRow", parent = rejoinCard, size = UDim2.new(1, 0, 0, 42), transparency = 1, order = 1 })
-newLabel({ name = "Title", parent = toggleRow, text = "Server Rejoiner", size = UDim2.new(1, -70, 0, 22), font = FONT.bold, textSize = 17 })
-newLabel({
-	name = "Hint",
-	parent = toggleRow,
-	text = "Přechází mezi veřejnými servery této hry",
-	position = UDim2.fromOffset(0, 23),
-	size = UDim2.new(1, -70, 0, 16),
-	textSize = 12,
-	color = THEME.muted,
-	truncate = true,
-})
-UI.rejoinToggle = newToggle(toggleRow, Settings.rejoinerEnabled, function(wanted)
-	setRejoinerEnabled(wanted)
-end)
-
-local statusBox = newFrame({ name = "StatusBox", parent = rejoinCard, size = UDim2.new(1, 0, 0, 0), color = THEME.inset, order = 2, autoY = true })
-addCorner(statusBox, UDim.new(0, 10))
-addPadding(statusBox, 10, 12, 10, 30)
-UI.statusDot = newFrame({ name = "Dot", parent = statusBox, size = UDim2.fromOffset(10, 10), position = UDim2.fromOffset(-19, 5), color = THEME.off })
-addCorner(UI.statusDot, UDim.new(1, 0))
-UI.statusText = newLabel({
-	name = "Text",
-	parent = statusBox,
-	text = "",
-	size = UDim2.new(1, 0, 0, 0),
-	autoY = true,
-	wrap = true,
-	textSize = 14,
-	font = FONT.medium,
-	yAlign = Enum.TextYAlignment.Top,
-})
-
-local actionRow = newFrame({ name = "Actions", parent = rejoinCard, size = UDim2.new(1, 0, 0, 40), transparency = 1, order = 3 })
-local hopButton, hopFill, hopLabel = newPrimaryButton({ name = "HopNow", parent = actionRow, text = "Přejít teď", size = UDim2.new(0.5, -5, 1, 0) })
-UI.hopButton, UI.hopLabel = hopButton, hopLabel
-UI.rejoinButton = newButton({
-	name = "RejoinSame",
-	parent = actionRow,
-	text = "Rejoin",
-	size = UDim2.new(0.5, -5, 1, 0),
-	position = UDim2.new(0.5, 5, 0, 0),
-	textSize = 15,
-})
-addCorner(UI.rejoinButton, UDim.new(0, 10))
-addStroke(UI.rejoinButton, THEME.stroke, 1, 0)
-
--- Karta 2: STAV PŘIPOJENÍ (skutečné hodnoty, obnovují se 1× za sekundu)
-local connectionCard = newCard("ConnectionCard", 2, "STAV PŘIPOJENÍ")
-local function newInfoRow(order, key)
-	local row = newFrame({ name = "Row" .. order, parent = connectionCard, size = UDim2.new(1, 0, 0, 20), transparency = 1, order = order })
-	newLabel({ name = "Key", parent = row, text = key, size = UDim2.new(0.45, 0, 1, 0), textSize = 14, color = THEME.muted })
-	return newLabel({
-		name = "Value",
-		parent = row,
-		text = "…",
-		size = UDim2.new(0.55, 0, 1, 0),
-		position = UDim2.fromScale(0.45, 0),
-		textSize = 14,
-		font = FONT.medium,
-		xAlign = Enum.TextXAlignment.Right,
-		truncate = true,
-		rich = true,
-	})
-end
-UI.info = {
-	game = newInfoRow(1, "Hra"),
-	server = newInfoRow(2, "Server (JobId)"),
-	serverType = newInfoRow(3, "Typ serveru"),
-	players = newInfoRow(4, "Hráči"),
-	ping = newInfoRow(5, "Ping"),
-	uptime = newInfoRow(6, "V tomto serveru"),
-	hops = newInfoRow(7, "Přechody"),
-}
-
--- Karta 3: NASTAVENÍ
-local settingsCard = newCard("SettingsCard", 3, "NASTAVENÍ")
-local dwellRow = newFrame({ name = "DwellRow", parent = settingsCard, size = UDim2.new(1, 0, 0, 38), transparency = 1, order = 1 })
-newLabel({ name = "Label", parent = dwellRow, text = "Doba v serveru", size = UDim2.new(1, -144, 0, 20), textSize = 14, font = FONT.medium })
-newLabel({
-	name = "Hint",
-	parent = dwellRow,
-	text = "před dalším přechodem",
-	position = UDim2.fromOffset(0, 20),
-	size = UDim2.new(1, -144, 0, 16),
-	textSize = 12,
-	color = THEME.muted,
-	truncate = true,
-})
-local Rejoiner -- dopředná deklarace, tabulka se vytvoří v sekci 9
-UI.dwellStepper = newStepper(dwellRow, function(direction)
-	local value = Logic.stepDwell(Settings.dwellSeconds, direction, CONFIG.minDwell, CONFIG.maxDwell)
-	if value == Settings.dwellSeconds then
-		return
-	end
-	Settings.dwellSeconds = value
-	UI.dwellStepper.setText(Logic.formatDwell(value))
-	markDirty()
-	-- Běžící odpočet v serveru se přepočítá podle nové doby.
-	if Rejoiner and Rejoiner.dwellAnchor then
-		Rejoiner.nextAttemptAt = Rejoiner.dwellAnchor + value
-	end
-end)
-
-newLabel({ name = "ModeLabel", parent = settingsCard, text = "Výběr serveru", order = 2, size = UDim2.new(1, 0, 0, 18), textSize = 14, font = FONT.medium })
-UI.modeSegmented = newSegmented(settingsCard, 3, {
-	{ key = "random", label = "Náhodně" },
-	{ key = "fuller", label = "Plnější" },
-	{ key = "emptier", label = "Prázdnější" },
-}, Settings.serverMode, function(key, label)
-	Settings.serverMode = key
-	Settings.serverCache = nil -- jiný režim = jinak seřazený seznam
-	markDirty()
-	log("info", "Výběr serveru: " .. label)
-end)
-
-local reloadRow = newFrame({ name = "ReloadRow", parent = settingsCard, size = UDim2.new(1, 0, 0, 42), transparency = 1, order = 4 })
-newLabel({ name = "Title", parent = reloadRow, text = "Spustit znovu po teleportu", size = UDim2.new(1, -70, 0, 20), textSize = 14, font = FONT.medium })
-newLabel({
-	name = "Hint",
-	parent = reloadRow,
-	text = "CarTHub se v novém serveru otevře sám",
-	position = UDim2.fromOffset(0, 21),
-	size = UDim2.new(1, -70, 0, 16),
-	textSize = 12,
-	color = THEME.muted,
-	truncate = true,
-})
-local refreshNotes -- dopředná deklarace
-UI.reloadToggle = newToggle(reloadRow, Settings.autoReload and Exec.queueOnTeleport ~= nil, function(wanted)
-	Settings.autoReload = wanted
-	UI.reloadToggle.set(wanted, true)
-	saveSettingsNow()
-	log("info", wanted and "Spuštění po teleportu zapnuto" or "Spuštění po teleportu vypnuto")
-	refreshNotes()
-end)
-UI.reloadToggle.setEnabled(Exec.queueOnTeleport ~= nil)
-
-UI.capsLabel = newLabel({
-	name = "Capabilities",
-	parent = settingsCard,
-	order = 5,
-	size = UDim2.new(1, 0, 0, 0),
-	autoY = true,
-	wrap = true,
-	rich = true,
-	textSize = 12,
-	color = THEME.muted,
-})
-UI.notesLabel = newLabel({
-	name = "Notes",
-	parent = settingsCard,
-	order = 6,
-	size = UDim2.new(1, 0, 0, 0),
-	autoY = true,
-	wrap = true,
-	textSize = 12,
-	color = THEME.warn,
-	yAlign = Enum.TextYAlignment.Top,
-})
-
--- Karta 4: UDÁLOSTI
-local logCard = newCard("LogCard", 4, "UDÁLOSTI")
-for i = 1, CONFIG.logLines do
-	Log.labels[i] = newLabel({
-		name = "Line" .. i,
-		parent = logCard,
-		order = i,
-		size = UDim2.new(1, 0, 0, 0),
-		autoY = true,
-		wrap = true,
-		rich = true,
-		textSize = 12,
-		font = FONT.mono,
-		color = THEME.muted,
-		yAlign = Enum.TextYAlignment.Top,
-	})
-end
-Log.render()
-
--- Patička: ukončení skriptu + verze
-local footer = newFrame({ name = "Footer", parent = body, size = UDim2.new(1, 0, 0, 36), transparency = 1, order = 5 })
-UI.unloadButton = newButton({
-	name = "Unload",
-	parent = footer,
-	text = "Ukončit CarTHub",
-	size = UDim2.new(0, 156, 1, 0),
-	textColor = THEME.bad,
-	textSize = 13,
-})
-addCorner(UI.unloadButton, UDim.new(0, 10))
-addStroke(UI.unloadButton, THEME.stroke, 1, 0)
-bindFeedback(UI.unloadButton, UI.unloadButton, THEME.panelHi, THEME.panelHover, THEME.panelPress)
-newLabel({
-	name = "Version",
-	parent = footer,
-	text = UserInputService.KeyboardEnabled and ("v" .. VERSION .. "  ·  RightShift skryje okno") or ("v" .. VERSION),
-	size = UDim2.new(1, -166, 1, 0),
-	position = UDim2.new(1, 0, 0, 0),
-	anchor = Vector2.new(1, 0),
-	textSize = 11,
-	color = THEME.faint,
-	xAlign = Enum.TextXAlignment.Right,
-	truncate = true,
-})
-
--- Plovoucí tlačítko pro znovuotevření (dá se přetáhnout, ťuknutí otevře okno)
-local FAB_SIZE = 54
-local fab = newButton({
-	name = "Fab",
-	parent = screenGui,
-	size = UDim2.fromOffset(FAB_SIZE, FAB_SIZE),
-	anchor = Vector2.new(0.5, 0.5),
-	color = THEME.gradientHover,
-})
-fab.Visible = false
-addCorner(fab, UDim.new(1, 0))
-addGradient(fab, THEME.accentA, THEME.accentB, 45)
-addStroke(fab, THEME.white, 1.5, 0.55)
-newLabel({
-	name = "Glyph",
-	parent = fab,
-	text = "C",
-	size = UDim2.new(1, 0, 1, 0),
-	font = FONT.heavy,
-	textSize = 24,
-	color = THEME.white,
-	xAlign = Enum.TextXAlignment.Center,
-})
-UI.fabDot = newFrame({
-	name = "StatusDot",
-	parent = fab,
-	size = UDim2.fromOffset(14, 14),
-	position = UDim2.new(1, -1, 0, 1),
-	anchor = Vector2.new(1, 0),
-	color = THEME.off,
-})
-addCorner(UI.fabDot, UDim.new(1, 0))
-addStroke(UI.fabDot, THEME.bg, 2, 0)
-local fabScale = Instance.new("UIScale")
-fabScale.Parent = fab
-
--- Vložení GUI: gethui() executoru → CoreGui → PlayerGui
-local function mountGui()
-	if Exec.gethui then
-		local ok, hui = pcall(Exec.gethui)
-		if ok and typeof(hui) == "Instance" then
-			local okParent = pcall(function()
-				screenGui.Parent = hui
-			end)
-			if okParent and screenGui.Parent == hui then
-				return "gethui"
-			end
-		end
-	end
-	local okCore = pcall(function()
-		screenGui.Parent = game:GetService("CoreGui")
-	end)
-	if okCore and screenGui.Parent ~= nil then
-		return "CoreGui"
-	end
-	screenGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-	return "PlayerGui"
-end
-UI.mountedIn = mountGui()
-
---------------------------------------------------------------------------------
--- 8) Rozložení, posouvání, otevření/zavření
---------------------------------------------------------------------------------
-local Layout = { scale = 1, height = CONFIG.baseHeight, fabScale = 1, animating = false }
-
-local function clampMainOffset(x, y)
-	local screen = screenGui.AbsoluteSize
-	local w = CONFIG.baseWidth * Layout.scale
-	local h = Layout.height * Layout.scale
-	local maxX = math.max(0, math.floor((screen.X - w) / 2))
-	local maxY = math.max(0, math.floor((screen.Y - h) / 2))
-	return Logic.clamp(math.floor(x), -maxX, maxX), Logic.clamp(math.floor(y), -maxY, maxY)
-end
-
-local function clampFab(x, y)
-	local screen = screenGui.AbsoluteSize
-	local half = math.ceil(FAB_SIZE / 2 * Layout.fabScale) + 4
-	return Logic.clamp(math.floor(x), half, math.max(half, screen.X - half)),
-		Logic.clamp(math.floor(y), half, math.max(half, screen.Y - half))
-end
-
--- Měřítko podle velikosti obrazovky: telefon na šířku ~0,8, PC 1,0. Výška okna
--- se zkrátí, obsah se pak dá rolovat.
-local function applyLayout()
-	local screen = screenGui.AbsoluteSize
-	if screen.X < 50 or screen.Y < 50 then
-		return
-	end
-	local scale = Logic.clamp(math.min(screen.X / 460, screen.Y / 400), 0.78, 1)
-	Layout.scale = scale
-	Layout.height = Logic.clamp(math.floor((screen.Y - 16) / scale), 260, CONFIG.baseHeight)
-	Layout.fabScale = Logic.clamp(scale, 0.85, 1)
-	main.Size = UDim2.fromOffset(CONFIG.baseWidth, Layout.height)
-	if not Layout.animating then
-		mainScale.Scale = scale
-	end
-	fabScale.Scale = Layout.fabScale
-	local x, y = clampMainOffset(Settings.window.x, Settings.window.y)
-	main.Position = UDim2.new(0.5, x, 0.5, y)
-	local fx, fy = 44, math.floor(screen.Y * 0.4)
-	if Settings.fab.placed then
-		fx, fy = Settings.fab.x, Settings.fab.y
-	end
-	fx, fy = clampFab(fx, fy)
-	fab.Position = UDim2.fromOffset(fx, fy)
-end
-
--- Tažení myší i prstem. Pohyb pod 6 px se bere jako ťuknutí (onTap).
-local function makeDraggable(handle, getStart, apply, onRelease, onTap)
-	local drag = nil
-	connect(handle.InputBegan, function(input)
-		if drag and drag.input.UserInputState ~= Enum.UserInputState.End then
-			return
-		end
-		local inputType = input.UserInputType
-		if inputType == Enum.UserInputType.MouseButton1 or inputType == Enum.UserInputType.Touch then
-			local startX, startY = getStart()
-			drag = {
-				input = input,
-				pointerX = input.Position.X,
-				pointerY = input.Position.Y,
-				startX = startX,
-				startY = startY,
-				moved = false,
-			}
-		end
-	end)
-	connect(UserInputService.InputChanged, function(input)
-		if not drag then
-			return
-		end
-		local followsMouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
-			and input.UserInputType == Enum.UserInputType.MouseMovement
-		if input ~= drag.input and not followsMouse then
-			return
-		end
-		local dx = input.Position.X - drag.pointerX
-		local dy = input.Position.Y - drag.pointerY
-		if not drag.moved and math.abs(dx) + math.abs(dy) < 6 then
-			return
-		end
-		drag.moved = true
-		apply(drag.startX + dx, drag.startY + dy)
-	end)
-	connect(UserInputService.InputEnded, function(input)
-		if not drag then
-			return
-		end
-		local sameMouse = drag.input.UserInputType == Enum.UserInputType.MouseButton1
-			and input.UserInputType == Enum.UserInputType.MouseButton1
-		if input ~= drag.input and not sameMouse then
-			return
-		end
-		local moved = drag.moved
-		drag = nil
-		if moved then
-			if onRelease then
-				onRelease()
-			end
-		elseif onTap then
-			onTap()
-		end
-	end)
-end
-
-setWindowOpen = function(open, animate)
-	Settings.window.open = open
-	markDirty()
-	if open then
-		fab.Visible = false
-		main.Visible = true
-		if animate then
-			Layout.animating = true
-			mainScale.Scale = Layout.scale * 0.9
-			local opening = tween(mainScale, 0.22, { Scale = Layout.scale }, Enum.EasingStyle.Back)
-			opening.Completed:Once(function(playbackState)
-				Layout.animating = false
-				if playbackState == Enum.PlaybackState.Completed then
-					mainScale.Scale = Layout.scale
-				end
-			end)
-		else
-			mainScale.Scale = Layout.scale
-		end
-	else
-		fab.Visible = true
-		if animate then
-			Layout.animating = true
-			local closing = tween(mainScale, 0.14, { Scale = Layout.scale * 0.88 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-			closing.Completed:Once(function(playbackState)
-				if playbackState ~= Enum.PlaybackState.Completed then
-					return
-				end
-				Layout.animating = false
-				if not Settings.window.open then
-					main.Visible = false
-					mainScale.Scale = Layout.scale
-				end
-			end)
-			fabScale.Scale = Layout.fabScale * 0.6
-			tween(fabScale, 0.22, { Scale = Layout.fabScale }, Enum.EasingStyle.Back)
-		else
-			main.Visible = false
-		end
-	end
-end
-
-makeDraggable(titleBar, function()
-	return main.Position.X.Offset, main.Position.Y.Offset
-end, function(x, y)
-	local cx, cy = clampMainOffset(x, y)
-	Settings.window.x, Settings.window.y = cx, cy
-	main.Position = UDim2.new(0.5, cx, 0.5, cy)
-end, markDirty, nil)
-
-makeDraggable(fab, function()
-	return fab.Position.X.Offset, fab.Position.Y.Offset
-end, function(x, y)
-	local cx, cy = clampFab(x, y)
-	fab.Position = UDim2.fromOffset(cx, cy)
-	Settings.fab.x, Settings.fab.y, Settings.fab.placed = cx, cy, true
-end, markDirty, function()
-	setWindowOpen(true, true)
-end)
-
-connect(closeButton.Activated, function()
-	setWindowOpen(false, true)
-end)
-
-if UserInputService.KeyboardEnabled then
-	connect(UserInputService.InputBegan, function(input, gameProcessed)
-		if not gameProcessed and input.KeyCode == Enum.KeyCode.RightShift then
-			setWindowOpen(not Settings.window.open, true)
-		end
-	end)
-end
-
---------------------------------------------------------------------------------
--- 9) Stav: tečka, text, informace o připojení
---------------------------------------------------------------------------------
-local PHASES = {
-	off = { color = THEME.off, pulse = false },
-	waiting = { color = THEME.accentA, pulse = false },
-	fetching = { color = THEME.warn, pulse = true },
-	teleporting = { color = THEME.accentB, pulse = true },
-	backoff = { color = THEME.warn, pulse = false },
-	blocked = { color = THEME.bad, pulse = false },
-	stopped = { color = THEME.bad, pulse = false },
-	failed = { color = THEME.bad, pulse = false },
-	ok = { color = THEME.good, pulse = false },
-}
-local Status = { phase = nil, text = nil, pulse = nil }
-
--- Tečka pulzuje jen během skutečné operace (stahování seznamu, teleport).
-local function setStatus(phase, text)
-	if phase ~= Status.phase then
-		Status.phase = phase
-		local style = PHASES[phase] or PHASES.off
-		tween(UI.statusDot, 0.2, { BackgroundColor3 = style.color })
-		tween(UI.fabDot, 0.2, { BackgroundColor3 = style.color })
-		if Status.pulse then
-			Status.pulse:Cancel()
-			Status.pulse = nil
-		end
-		UI.statusDot.BackgroundTransparency = 0
-		if style.pulse then
-			local info = TweenInfo.new(0.55, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
-			Status.pulse = TweenService:Create(UI.statusDot, info, { BackgroundTransparency = 0.7 })
-			Status.pulse:Play()
-		end
-	end
-	if text ~= Status.text then
-		Status.text = text
-		UI.statusText.Text = text
-	end
-end
-
-local IS_TARGET_GAME = game.PlaceId == TARGET_GAME.placeId
-
-local function serverKind()
-	local okId, privateId = pcall(function()
-		return game.PrivateServerId
-	end)
-	if not okId or type(privateId) ~= "string" or privateId == "" then
-		return "veřejný", false
-	end
-	local okOwner, ownerId = pcall(function()
-		return game.PrivateServerOwnerId
-	end)
-	if okOwner and ownerId ~= 0 then
-		return "soukromý (VIP)", true
-	end
-	return "rezervovaný", true
-end
-
-local function refreshInfo()
-	local info = UI.info
-	if IS_TARGET_GAME then
-		info.game.Text = '<font color="#22C55E">' .. TARGET_GAME.name .. "</font>"
-	else
-		info.game.Text = string.format('<font color="#F59E0B">jiná hra (%d)</font>', game.PlaceId)
-	end
-	info.server.Text = Logic.shortId(game.JobId) .. "…"
-	info.serverType.Text = (serverKind())
-	info.players.Text = string.format("%d / %d", #Players:GetPlayers(), Players.MaxPlayers)
-	local okPing, ping = pcall(function()
-		return LocalPlayer:GetNetworkPing()
-	end)
-	if okPing and Logic.isNumber(ping) then
-		info.ping.Text = string.format("%d ms", math.floor(ping * 1000 + 0.5))
-	else
-		info.ping.Text = "nezjištěno"
-	end
-	info.uptime.Text = Logic.formatClock(time())
-	info.hops.Text = string.format("potvrzené %d · chyby %d", Settings.stats.confirmed, Settings.stats.failed)
-end
-
-local function yesNo(flag)
-	if flag then
-		return '<font color="#22C55E">ano</font>'
-	end
-	return '<font color="#F87171">ne</font>'
-end
-
-local function refreshCapabilities()
-	UI.capsLabel.Text = "Executor – HTTP: "
-		.. yesNo(Exec.hasHttp)
-		.. "  ·  soubory: "
-		.. yesNo(Store.available)
-		.. "  ·  fronta po teleportu: "
-		.. yesNo(Exec.queueOnTeleport ~= nil)
-end
-
-refreshNotes = function()
-	local notes = {}
-	if not Exec.hasHttp then
-		notes[#notes + 1] = "• Bez HTTP nejde stáhnout seznam serverů – server vybere Roblox (může to být i ten stejný)."
-	end
-	if not Exec.queueOnTeleport then
-		notes[#notes + 1] = "• Executor nemá queue_on_teleport – po přechodu spusť CarTHub znovu, nebo ho dej do auto-execute složky executoru."
-	end
-	if not Store.available then
-		notes[#notes + 1] = "• Executor nemá writefile/readfile – nastavení se v zařízení neuloží."
-	elseif Store.problem then
-		notes[#notes + 1] = "• Úložiště: " .. Store.problem
-	end
-	if not IS_TARGET_GAME then
-		notes[#notes + 1] = "• Nejsi ve Steal a Brainrot – přechody poběží v aktuální hře."
-	end
-	local _, isPrivate = serverKind()
-	if isPrivate then
-		notes[#notes + 1] = "• Jsi v soukromém/rezervovaném serveru – Rejoin sem nemusí projít, přechod vede do veřejných serverů."
-	end
-	if Exec.queueOnTeleport and not Settings.autoReload then
-		notes[#notes + 1] = "• Spuštění po teleportu je vypnuté – v novém serveru se CarTHub sám neotevře."
-	end
-	UI.notesLabel.Text = table.concat(notes, "\n")
-	UI.notesLabel.Visible = #notes > 0
-end
-
---------------------------------------------------------------------------------
--- 10) Server Rejoiner: výběr serveru, teleport, chyby, ochrany
---------------------------------------------------------------------------------
-local rng = Random.new()
-local function randomInt(n)
-	if n <= 1 then
-		return 1
-	end
-	return rng:NextInteger(1, n)
-end
-
-Rejoiner = {
-	busy = false,
-	manualRequest = nil,
-	nextAttemptAt = 0,
-	dwellAnchor = nil,
-	consecutiveFailures = 0,
-	waitPhase = "waiting",
-	waitPrefix = nil,
-	waitVerb = "Další přechod za",
-	apiCooldownUntil = 0,
-}
-
-local Watch = { active = false, failure = nil, state = nil, stateAt = 0, label = "", lastQueueAt = -1000 }
-
-local TELEPORT_STATE_TEXT = {
-	RequestedFromServer = "požadavek ze serveru",
-	Started = "teleport zahájen",
-	WaitingForServer = "čekám na cílový server",
-	InProgress = "připojuji se",
-	Failed = "teleport selhal",
-}
-
-function UI.refreshButtons()
-	local transparency = Rejoiner.busy and 0.55 or 0
-	UI.hopLabel.TextTransparency = transparency
-	UI.rejoinButton.TextTransparency = transparency
-end
-bindFeedback(UI.hopButton, hopFill, THEME.gradientIdle, THEME.gradientHover, THEME.gradientPress, function()
-	return not Rejoiner.busy
-end)
-bindFeedback(UI.rejoinButton, UI.rejoinButton, THEME.panelHi, THEME.panelHover, THEME.panelPress, function()
-	return not Rejoiner.busy
-end)
-
-local function scheduleNext(delaySeconds, phase, prefix, verb)
-	Rejoiner.nextAttemptAt = os.clock() + delaySeconds
-	Rejoiner.dwellAnchor = nil
-	Rejoiner.waitPhase = phase or "waiting"
-	Rejoiner.waitPrefix = prefix
-	Rejoiner.waitVerb = verb or "další pokus za"
-end
-
-local function scheduleDwell(prefix, phase)
-	scheduleNext(Settings.dwellSeconds, phase or "waiting", prefix, prefix and "další přechod za" or "Další přechod za")
-	Rejoiner.dwellAnchor = os.clock()
-end
-
--- HTTP přes executor: request() (vrací i stavový kód), jinak game:HttpGet.
-local function httpGet(url)
-	local requestError = nil
-	if Exec.request then
-		local ok, response = pcall(Exec.request, { Url = url, Method = "GET", Headers = { Accept = "application/json" } })
-		if ok and type(response) == "table" then
-			local code = tonumber(response.StatusCode)
-			if code and (code < 200 or code >= 300) then
-				return nil, code, "Roblox API odpovědělo HTTP " .. tostring(code)
-			end
-			if type(response.Body) == "string" and response.Body ~= "" then
-				return response.Body, code, nil
-			end
-			requestError = "prázdná odpověď"
-		else
-			requestError = ok and "neplatná odpověď executoru" or tostring(response)
-		end
-	end
-	if Exec.hasHttpGet then
-		local ok, bodyText = pcall(function()
-			return game:HttpGet(url)
-		end)
-		if ok and type(bodyText) == "string" and bodyText ~= "" then
-			return bodyText, nil, nil
-		end
-		return nil, nil, "HttpGet selhal: " .. tostring(bodyText)
-	end
-	return nil, nil, "HTTP požadavek selhal: " .. tostring(requestError)
-end
-
-local function fetchServerPage(order, cursor)
-	local url = string.format(CONFIG.serversUrl, game.PlaceId, order)
-	if cursor then
-		url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
-	end
-	local bodyText, code, httpError = httpGet(url)
-	if not bodyText then
-		return nil, nil, httpError, code
-	end
-	local decoded = decodeJson(bodyText)
-	if decoded == nil then
-		return nil, nil, "Roblox API vrátilo neplatný JSON", code
-	end
-	local list, nextCursor, parseError = Logic.parseServerPage(decoded)
-	if not list then
-		if parseError and string.find(parseError, "TooManyRequests", 1, true) then
-			code = 429
-		end
-		return nil, nil, parseError, code
-	end
-	return list, nextCursor, nil, code
-end
-
--- Najde vhodný jiný server. Vrací server, nebo nil + důvod (pak vybere Roblox).
-local function findServer()
-	if not Exec.hasHttp then
-		return nil, "executor neumí HTTP"
-	end
-	local mode = Settings.serverMode
-	local order = Logic.sortOrderFor(mode)
-	local visited = Logic.visitedSet(Settings.visited)
-	local current = game.JobId
-	local cursor = nil
-	local cache = Settings.serverCache
-	if cache and cache.order == order and os.time() - cache.t < CONFIG.serverCacheTTL then
-		local pick = Logic.pickServer(cache.list, current, visited, mode, randomInt, CONFIG.topPick)
-		if pick then
-			return pick, nil
-		end
-		cursor = cache.cursor
-	end
-	if os.clock() < Rejoiner.apiCooldownUntil then
-		return nil, "Roblox API dočasně omezilo dotazy (429)"
-	end
-	for page = 1, CONFIG.maxPagesPerAttempt do
-		setStatus("fetching", string.format("Načítám seznam serverů z Roblox API (strana %d)…", page))
-		local list, nextCursor, fetchError, code = fetchServerPage(order, cursor)
-		if not list then
-			if code == 429 then
-				Rejoiner.apiCooldownUntil = os.clock() + CONFIG.apiCooldown
-			end
-			if cursor then
-				Settings.serverCache = nil
-			end
-			return nil, "seznam serverů: " .. tostring(fetchError)
-		end
-		Settings.serverCache = { t = os.time(), order = order, list = list, cursor = nextCursor }
-		markDirty()
-		local pick = Logic.pickServer(list, current, visited, mode, randomInt, CONFIG.topPick)
-		if pick then
-			return pick, nil
-		end
-		if not nextCursor or not isAlive() then
+	local c = cands()
+	local tries = 0
+	while #c < 3 and tries < 2 do
+		local ok, why = Pool.fetch()
+		if not ok then
+			if #c == 0 then return nil, why end
 			break
 		end
-		cursor = nextCursor
-		task.wait(1) -- šetrně k Roblox API
+		c = cands()
+		tries = tries + 1
 	end
-	return nil, "v seznamu není vhodný volný server"
+	if #c == 0 then return nil, "žádné volné servery" end
+	if Settings.order == "random" then return c[math.random(1, math.min(#c, 25))] end
+	return c[1]
 end
 
--- Kód do fronty po teleportu (queue_on_teleport): soubor s jádrem, nebo vložené jádro.
-local function queueReload()
-	if not Settings.autoReload or not Exec.queueOnTeleport then
-		return false
-	end
-	if os.clock() - Watch.lastQueueAt < 5 then
-		return true
-	end
-	local payload = nil
-	if Store.coreSaved then
-		payload = Logic.buildFileLoader(Store.corePath)
-	elseif SELF_SOURCE then
-		local carried = nil
-		if not Store.available then
-			local ok, encoded = pcall(function()
-				return HttpService:JSONEncode(Settings)
-			end)
-			if ok then
-				carried = encoded
-			end
-		end
-		payload = Logic.buildEmbeddedLoader(SELF_SOURCE, carried)
-	end
-	if not payload then
-		log("warn", "Chybí zdroj CarTHubu pro frontu – po teleportu ho spusť znovu")
-		return false
-	end
-	local ok, queueError = pcall(Exec.queueOnTeleport, payload)
+-------------------------------------------------- teleport
+local TP = { failed = nil, strikes = 0 }
+
+connect(TeleportService.TeleportInitFailed, function(player, result, msg)
+	if player ~= LP then return end
+	TP.failed = { result = tostring(result), msg = tostring(msg or "") }
+end)
+
+function TP.classify(f)
+	local r = (f.result .. " " .. f.msg):lower()
+	if r:find("unauthorized", 1, true) or r:find("restricted", 1, true) or r:find("773", 1, true) then return "restricted" end
+	if r:find("flood", 1, true) then return "flooded" end
+	if r:find("isteleporting", 1, true) or r:find("already", 1, true) then return "busy" end
+	if r:find("full", 1, true) or r:find("772", 1, true) then return "full" end
+	if r:find("ended", 1, true) or r:find("notfound", 1, true) or r:find("not found", 1, true)
+		or r:find("771", 1, true) or r:find("770", 1, true) then return "gone" end
+	return "other"
+end
+
+-- Returns only on failure (a successful teleport ends this client session).
+function TP.go(jobId)
+	TP.failed = nil
+	State.pending = jobId
+	saveState()
+	queueReload()
+	local ok, err = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, LP) end)
 	if not ok then
-		log("warn", "queue_on_teleport selhal: " .. tostring(queueError))
+		local kind = TP.classify({ result = "error", msg = tostring(err) })
+		return false, kind, tostring(err)
+	end
+	local t0 = os.clock()
+	while os.clock() - t0 < CONFIG.TELEPORT_TIMEOUT do
+		if TP.failed then return false, TP.classify(TP.failed), TP.failed.msg end
+		if not Runtime.alive then return false, "stopped", "" end
+		task.wait(0.2)
+	end
+	return false, "timeout", "bez odpovědi"
+end
+
+local function onBlocked(cand)
+	local link = cand and Core.joinLink(game.PlaceId, cand.id) or ""
+	if link ~= "" then clip(link) end
+	setMode("idle")
+	Runtime.sub = "blocked"
+	log("Teleport z klienta je blokovaný (Unauthorized / 773) " .. CONFIG.RESTRICTED_STRIKES .. "x po sobě.")
+	log("Odkaz na poslední server je ve schránce: otevři ho v prohlížeči. Když nejde ani ten, hra servery uzamkla a auto hop tady nepojede.")
+	notify("Teleport blokován", "Hra odmítá teleport z klienta (773).")
+end
+
+-- Shared by FINDER, SCANNER and manual joins. Returns "ok"-less: it returns after a failure.
+local function handleTeleportFailure(kind, msg, cand)
+	log("Teleport selhal: " .. tostring(kind) .. (msg and msg ~= "" and (" (" .. msg .. ")") or ""))
+	if kind == "restricted" then
+		TP.strikes = TP.strikes + 1
+		if TP.strikes >= CONFIG.RESTRICTED_STRIKES then
+			onBlocked(cand)
+			return "blocked"
+		end
+	else
+		TP.strikes = 0
+	end
+	if kind == "flooded" then return 8 end
+	if kind == "busy" then return 3 end
+	if kind == "timeout" then return 1 end
+	return Settings.hopDelay
+end
+
+local function hopAttempt()
+	Runtime.sub = "hop"
+	local cand, why = Pool.next()
+	if not cand then
+		log("Nemám kam skočit: " .. tostring(why))
+		task.wait((tostring(why):find("429", 1, true)) and 6 or 3)
+		return
+	end
+	State.visited[cand.id] = os.time()
+	Runtime.lastCandidate = cand
+	log(string.format("Skok -> %s... (%d/%d hráčů)", cand.id:sub(1, 8), math.floor(tonumber(cand.playing) or 0), math.floor(tonumber(cand.maxPlayers) or 0)))
+	local _, kind, msg = TP.go(cand.id)
+	if kind == "stopped" then return end
+	local delay = handleTeleportFailure(kind, msg, cand)
+	if delay ~= "blocked" then task.wait(delay) end
+end
+
+-------------------------------------------------- scanning
+local function scanNow()
+	local ctx = {
+		workspace = workspace, paths = GAME.PATHS, localNames = localNames,
+		includeOwn = Settings.includeOwn, includeConveyor = Settings.includeConveyor,
+	}
+	local ok, res = pcall(Core.scan, ctx)
+	if not ok then
+		log("Chyba skenu: " .. tostring(res))
+		return nil
+	end
+	Runtime.lastScan = res
+	Gui.resultsDirty = true
+	return res
+end
+
+local function streamAssist()
+	if not CONFIG.STREAM_ASSIST or Core.safeGet(workspace, "StreamingEnabled") ~= true then return end
+	local plots = workspace:FindFirstChild(GAME.PATHS.PLOTS)
+	if not plots then return end
+	local n = 0
+	for _, plot in ipairs(plots:GetChildren()) do
+		n = n + 1
+		if n > 12 then break end
+		pcall(function() LP:RequestStreamAroundAsync(plot:GetPivot().Position, 2) end)
+	end
+end
+
+local function scanSettled()
+	local deadline = os.clock() + CONFIG.PLOTS_WAIT
+	while Runtime.alive and not workspace:FindFirstChild(GAME.PATHS.PLOTS) and os.clock() < deadline do
+		task.wait(0.25)
+	end
+	streamAssist()
+	local t0 = os.clock()
+	local best, stable, lastCount = nil, 0, -1
+	while Runtime.alive do
+		local r = scanNow()
+		if r then
+			if not best or r.overheads > best.overheads or (r.overheads == best.overheads and #r.items > #best.items) then
+				best = r
+			end
+			if r.overheads == lastCount then stable = stable + 1 else stable = 0 end
+			lastCount = r.overheads
+		end
+		local elapsed = os.clock() - t0
+		if (elapsed >= CONFIG.SETTLE_MIN and stable >= 2) or elapsed >= CONFIG.SETTLE_MAX then break end
+		task.wait(CONFIG.SCAN_STEP)
+	end
+	if best then
+		Runtime.lastScan = best
+		Gui.resultsDirty = true
+	end
+	return best
+end
+
+local function describeTop(r)
+	local top = r and r.items[1]
+	if not top then return "nic" end
+	return top.name .. " " .. Core.formatAmount(top.gen) .. "/s"
+end
+
+-------------------------------------------------- ESP
+local ESP = { objs = {} }
+local FONT, FONT_BOLD
+
+function ESP.clear()
+	for _, o in ipairs(ESP.objs) do pcall(function() o:Destroy() end) end
+	ESP.objs = {}
+end
+
+function ESP.show(items)
+	ESP.clear()
+	if not Gui.espFolder then return end
+	for i, it in ipairs(items) do
+		if i > CONFIG.ESP_MAX then break end
+		local adornee = it.overhead and Core.safeGet(it.overhead, "Adornee") or nil
+		local anchor = adornee or (it.overhead and it.overhead.Parent) or nil
+		local target = it.podium or anchor
+		if target then
+			pcall(function()
+				local h = Instance.new("Highlight")
+				h.Adornee = target
+				h.FillColor = Color3.fromRGB(255, 196, 0)
+				h.FillTransparency = 0.55
+				h.OutlineColor = Color3.fromRGB(255, 255, 255)
+				h.OutlineTransparency = 0
+				h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				h.Parent = Gui.espFolder
+				table.insert(ESP.objs, h)
+			end)
+		end
+		if anchor then
+			pcall(function()
+				local b = Instance.new("BillboardGui")
+				b.Adornee = anchor
+				b.Size = UDim2.new(0, 220, 0, 46)
+				b.StudsOffset = Vector3.new(0, 7, 0)
+				b.AlwaysOnTop = true
+				b.Parent = Gui.espFolder
+				local t = Instance.new("TextLabel")
+				t.Size = UDim2.new(1, 0, 1, 0)
+				t.BackgroundTransparency = 1
+				t.Text = tostring(it.name) .. "\n" .. Core.formatAmount(it.gen) .. "/s" .. (it.mutation and ("  " .. it.mutation) or "")
+				t.TextColor3 = Color3.fromRGB(255, 220, 60)
+				t.TextStrokeTransparency = 0.2
+				t.TextScaled = true
+				t.Font = FONT_BOLD
+				t.Parent = b
+				table.insert(ESP.objs, b)
+			end)
+		end
+	end
+end
+
+-------------------------------------------------- Discord webhook
+local Webhook = { last = 0 }
+
+function Webhook.send(title, items, color)
+	if Settings.webhookUrl == "" or #items == 0 then return false end
+	local wait = CONFIG.WEBHOOK_INTERVAL - (os.clock() - Webhook.last)
+	if wait > 0 then task.wait(wait) end
+	Webhook.last = os.clock()
+	local lines = {}
+	for i, it in ipairs(items) do
+		if i > 8 then break end
+		table.insert(lines, string.format("**%s** - %s/s%s", tostring(it.name), Core.formatAmount(it.gen), it.mutation and (" - " .. it.mutation) or ""))
+	end
+	local body = jencode({
+		username = "WexHub Finder",
+		embeds = { {
+			title = title,
+			description = table.concat(lines, "\n"),
+			color = color or 49407,
+			fields = {
+				{ name = "Hráči", value = string.format("%d/%d", #Players:GetPlayers(), math.floor(tonumber(Players.MaxPlayers) or 0)), inline = true },
+				{ name = "Job ID", value = "`" .. game.JobId .. "`", inline = false },
+				{ name = "Připojit", value = "[Otevřít server](" .. Core.joinLink(game.PlaceId, game.JobId) .. ")", inline = false },
+			},
+		} },
+	})
+	local _, status = http({ Url = Settings.webhookUrl, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+	if status ~= 200 and status ~= 204 then
+		log("Webhook HTTP " .. tostring(status))
 		return false
 	end
-	Watch.lastQueueAt = os.clock()
 	return true
 end
 
--- Teleport. Vrací se jen při neúspěchu: při úspěchu klient server opustí a tento
--- běh skriptu končí (pokračuje nová kopie z fronty v novém serveru).
-local function attemptTeleport(targetJobId, label)
-	Watch.active = true
-	Watch.failure = nil
-	Watch.state = nil
-	Watch.label = label
-	queueReload()
-	setStatus("teleporting", label .. " · odesílám požadavek Robloxu")
-	local started = os.clock()
-	local okCall, callError = pcall(function()
-		if targetJobId then
-			TeleportService:TeleportToPlaceInstance(game.PlaceId, targetJobId, LocalPlayer)
-		else
-			TeleportService:Teleport(game.PlaceId, LocalPlayer)
-		end
-	end)
-	if not okCall then
-		Watch.active = false
-		return false, "Roblox odmítl teleport: " .. tostring(callError), nil
-	end
-	while isAlive() do
-		local failure = Watch.failure
-		if failure then
-			Watch.active = false
-			local text = Logic.describeTeleportResult(failure.result).text
-			if failure.message ~= "" then
-				text = text .. " (" .. failure.message .. ")"
-			end
-			return false, text, failure.result
-		end
-		local elapsed = os.clock() - started
-		if Watch.state == "Failed" and os.clock() - Watch.stateAt > 2 then
-			Watch.active = false
-			return false, "Roblox ohlásil neúspěšný teleport", "Failure"
-		end
-		if Watch.state == nil and elapsed > CONFIG.teleportNoResponse then
-			Watch.active = false
-			return false, string.format("Roblox na teleport nereagoval do %d s", CONFIG.teleportNoResponse), nil
-		end
-		if elapsed > CONFIG.teleportHardTimeout then
-			Watch.active = false
-			return false, string.format("teleport se nedokončil do %d s", CONFIG.teleportHardTimeout), nil
-		end
-		task.wait(0.2)
-	end
-	Watch.active = false
-	return false, "CarTHub byl ukončen", nil
-end
+-------------------------------------------------- feed + relay + joiner
+local Feed = { items = {}, dead = {} }
+local Relay = { seq = 0, ws = nil, mode = "off", lastPoll = 0, lastWsTry = -1000 }
+local Joiner = { busy = false }
 
-connect(TeleportService.TeleportInitFailed, function(player, result, message)
-	if player ~= LocalPlayer then
-		return
-	end
-	local name = (typeof(result) == "EnumItem") and result.Name or tostring(result)
-	if Watch.active then
-		Watch.failure = { result = name, message = tostring(message or "") }
-	else
-		log("warn", "Teleport mimo CarTHub selhal: " .. name)
-	end
-end)
+function Feed.age(f) return f.ageMs / 1000 + (os.clock() - f.receivedAt) end
 
-connect(LocalPlayer.OnTeleport, function(state)
-	local name = (typeof(state) == "EnumItem") and state.Name or tostring(state)
-	Watch.state = name
-	Watch.stateAt = os.clock()
-	if name == "Started" or name == "RequestedFromServer" then
-		queueReload() -- i pro teleporty, které spustila hra sama
-	end
-	if Watch.active then
-		setStatus("teleporting", Watch.label .. " · Roblox: " .. (TELEPORT_STATE_TEXT[name] or name))
-	end
-end)
-
-local function handleFailure(message, resultName)
-	local info = resultName and Logic.describeTeleportResult(resultName) or nil
-	if not info or info.counts then
-		Rejoiner.consecutiveFailures = Rejoiner.consecutiveFailures + 1
-		Settings.stats.failed = Settings.stats.failed + 1
-		markDirty()
-	end
-	log("error", message)
-	if not Settings.rejoinerEnabled then
-		setStatus("failed", "Nepovedlo se: " .. message)
-		return
-	end
-	if Rejoiner.consecutiveFailures >= CONFIG.maxConsecutiveFailures then
-		setRejoinerEnabled(false, true)
-		setStatus(
-			"stopped",
-			string.format("Zastaveno po %d neúspěších za sebou. Poslední: %s", Rejoiner.consecutiveFailures, message)
-		)
-		log("error", "Server Rejoiner se vypnul kvůli opakovaným chybám")
-		return
-	end
-	local delay = (info and info.retryAfter)
-		or Logic.backoffSeconds(Rejoiner.consecutiveFailures, CONFIG.backoffBase, CONFIG.backoffMax, rng:NextNumber())
-	scheduleNext(
-		delay,
-		"backoff",
-		string.format("Nepovedlo se: %s (%d/%d)", message, Rejoiner.consecutiveFailures, CONFIG.maxConsecutiveFailures),
-		"další pokus za"
-	)
-end
-
--- kind: "auto" (z přepínače), "hop" (tlačítko Přejít teď), "rejoin" (stejný server)
-local function runHop(kind)
-	if Rejoiner.busy then
-		return
-	end
-	Rejoiner.busy = true
-	UI.refreshButtons()
-
-	-- Ochrana proti rychlému opakování (počítá i pokusy z předchozích serverů).
-	local now = os.time()
-	Settings.hopLog = Logic.pruneTimestamps(Settings.hopLog, now, CONFIG.rateWindow)
-	local wait = math.max(
-		Logic.rateLimitWait(Settings.hopLog, now, CONFIG.rateWindow, CONFIG.maxAttemptsPerWindow),
-		Logic.spacingWait(Settings.hopLog, now, CONFIG.minSpacing)
-	)
-	if wait > 0 then
-		Rejoiner.busy = false
-		UI.refreshButtons()
-		local reason = string.format(
-			"Ochrana: max. %d pokusů za %d min a %d s mezi pokusy",
-			CONFIG.maxAttemptsPerWindow,
-			math.floor(CONFIG.rateWindow / 60),
-			CONFIG.minSpacing
-		)
-		if kind == "auto" then
-			scheduleNext(wait, "blocked", reason, "další pokus za")
-		else
-			setStatus("blocked", reason .. " – zkus to za " .. Logic.formatClock(wait))
-		end
-		return
-	end
-
-	local targetId, label, pendingKind
-	if kind == "rejoin" then
-		targetId = game.JobId
-		label = "Rejoin do serveru " .. Logic.shortId(targetId)
-		pendingKind = "rejoin"
-	else
-		local server, reason = findServer()
-		if not isAlive() then
+function Feed.add(f)
+	if Feed.dead[f.jobId] then return end
+	f.receivedAt = os.clock()
+	for i, e in ipairs(Feed.items) do
+		if e.jobId == f.jobId and e.name == f.name then
+			Feed.items[i] = f
+			Gui.feedDirty = true
 			return
 		end
-		if server then
-			targetId = server.id
-			label = string.format("Přechod do serveru %s (%d/%d)", Logic.shortId(server.id), server.playing, server.maxPlayers)
-			pendingKind = "hop"
-		else
-			targetId = nil
-			label = "Přechod přes Roblox matchmaking"
-			pendingKind = "matchmaking"
-			log("warn", reason .. " – server vybere Roblox (může to být i stejný)")
-		end
 	end
-
-	-- Zápis ještě před teleportem: nový server podle něj ověří, kam ses dostal.
-	local stamp = os.time()
-	Settings.hopLog[#Settings.hopLog + 1] = stamp
-	if targetId and pendingKind == "hop" then
-		Settings.visited = Logic.addVisited(Settings.visited, targetId, stamp, CONFIG.visitedTTL, CONFIG.maxVisited)
-	end
-	Settings.pendingHop = { from = game.JobId, to = targetId or "", t = stamp, kind = pendingKind }
-	saveSettingsNow()
-	log("info", label)
-
-	local _, message, resultName = attemptTeleport(targetId, label)
-	-- Sem se dostaneme jen při neúspěchu.
-	Settings.pendingHop = nil
-	markDirty()
-	Rejoiner.busy = false
-	if not isAlive() then
-		return
-	end
-	UI.refreshButtons()
-	handleFailure(message, resultName)
+	table.insert(Feed.items, 1, f)
+	while #Feed.items > CONFIG.FEED_MAX do table.remove(Feed.items) end
+	Gui.feedDirty = true
 end
 
-local function workerStep()
-	if Rejoiner.busy then
-		return
+function Feed.markDead(jobId)
+	if type(jobId) ~= "string" then return end
+	jobId = jobId:lower()
+	Feed.dead[jobId] = true
+	for i = #Feed.items, 1, -1 do
+		if Feed.items[i].jobId == jobId then table.remove(Feed.items, i) end
 	end
-	local manual = Rejoiner.manualRequest
-	if manual then
-		Rejoiner.manualRequest = nil
-		runHop(manual)
-		return
-	end
-	if not Settings.rejoinerEnabled then
-		local phase = Status.phase
-		if phase == nil or phase == "waiting" or phase == "backoff" or phase == "blocked" then
-			setStatus("off", "Vypnuto – zapni přepínač nahoře")
-		end
-		return
-	end
-	local remaining = Rejoiner.nextAttemptAt - os.clock()
-	if remaining > 0 then
-		local countdown = Logic.formatClock(math.ceil(remaining))
-		if Rejoiner.waitPrefix then
-			setStatus(Rejoiner.waitPhase, Rejoiner.waitPrefix .. " · " .. Rejoiner.waitVerb .. " " .. countdown)
-		else
-			setStatus(Rejoiner.waitPhase, Rejoiner.waitVerb .. " " .. countdown)
-		end
-		return
-	end
-	Rejoiner.waitPrefix = nil
-	Rejoiner.waitPhase = "waiting"
-	runHop("auto")
+	Gui.feedDirty = true
 end
 
-setRejoinerEnabled = function(enabled, silent)
-	Settings.rejoinerEnabled = enabled
-	saveSettingsNow()
-	UI.rejoinToggle.set(enabled, true)
-	if silent then
-		return
-	end
-	if enabled then
-		Rejoiner.consecutiveFailures = 0
-		scheduleNext(CONFIG.enableGrace, "waiting", nil, "První přechod za")
-		log("info", "Server Rejoiner zapnut")
-	else
-		Rejoiner.waitPrefix = nil
-		log("info", "Server Rejoiner vypnut")
-		if Watch.active then
-			setStatus("teleporting", "Vypnuto – už odeslaný teleport Roblox dokončí")
-		else
-			setStatus("off", "Vypnuto")
+function Feed.prune()
+	for i = #Feed.items, 1, -1 do
+		if Feed.age(Feed.items[i]) > CONFIG.FEED_MAX_AGE then
+			table.remove(Feed.items, i)
+			Gui.feedDirty = true
 		end
 	end
 end
 
-connect(UI.hopButton.Activated, function()
-	if not Rejoiner.busy then
-		Rejoiner.manualRequest = "hop"
-	end
-end)
-connect(UI.rejoinButton.Activated, function()
-	if not Rejoiner.busy then
-		Rejoiner.manualRequest = "rejoin"
-	end
-end)
+function Relay.configured() return Settings.relayUrl ~= "" and Settings.relayToken ~= "" end
+function Relay.base() return (Settings.relayUrl:gsub("/+$", "")) end
+function Relay.headers() return { ["Content-Type"] = "application/json", ["X-Token"] = Settings.relayToken } end
 
--- Ukončení: 2× ťuknout do 3 s (ochrana proti omylu)
-local unloadArmedUntil = 0
-connect(UI.unloadButton.Activated, function()
-	if os.clock() < unloadArmedUntil then
-		unload("ukončeno uživatelem", false)
-		return
+function Relay.report(items)
+	if not Relay.configured() then return false end
+	local body = jencode({
+		placeId = Core.fmtId(game.PlaceId), jobId = game.JobId,
+		players = #Players:GetPlayers(), maxPlayers = math.floor(tonumber(Players.MaxPlayers) or 0),
+		items = items, v = Core.VERSION,
+	})
+	local resp, status = http({ Url = Relay.base() .. "/report", Method = "POST", Headers = Relay.headers(), Body = body })
+	if status ~= 200 then
+		log("Relay /report HTTP " .. tostring(status) .. " " .. tostring(resp or ""):sub(1, 80))
+		return false
 	end
-	unloadArmedUntil = os.clock() + 3
-	UI.unloadButton.Text = "Opravdu? Klepni znovu"
-	task.delay(3.1, function()
-		if isAlive() and os.clock() >= unloadArmedUntil then
-			UI.unloadButton.Text = "Ukončit CarTHub"
-		end
-	end)
-end)
+	return true
+end
 
-unload = function(reason, keepRejoiner)
-	if not Controller.alive then
-		return
+function Relay.dead(jobId)
+	if not Relay.configured() then return end
+	http({ Url = Relay.base() .. "/dead", Method = "POST", Headers = Relay.headers(), Body = jencode({ jobId = jobId }) })
+end
+
+function Relay.handle(list)
+	if type(list) ~= "table" then return end
+	for _, raw in ipairs(list) do
+		local f = Core.normalizeFinding(raw)
+		if f then Feed.add(f) end
 	end
-	Controller.alive = false
-	if not keepRejoiner then
-		Settings.rejoinerEnabled = false
+end
+
+function Relay.onMessage(msg)
+	local d = jdecode(msg)
+	if type(d) ~= "table" then return end
+	if d.type == "finding" then
+		Relay.handle({ d.data })
+	elseif d.type == "dead" then
+		Feed.markDead(d.jobId)
+	elseif d.type == "hello" then
+		Relay.seq = tonumber(d.seq) or Relay.seq
 	end
-	pcall(saveSettingsNow)
-	if Status.pulse then
-		pcall(function()
-			Status.pulse:Cancel()
-		end)
+end
+
+function Relay.connectWS()
+	if not WS_CONNECT then return false end
+	local url = Relay.base():gsub("^http", "ws") .. "/ws?token=" .. urlEncode(Settings.relayToken)
+	local ok, ws = pcall(WS_CONNECT, url)
+	if not ok or type(ws) ~= "table" and type(ws) ~= "userdata" then
+		log("WebSocket nejde, jedu přes polling (" .. tostring(ws) .. ")")
+		return false
 	end
-	for _, connection in ipairs(connections) do
-		pcall(function()
-			connection:Disconnect()
-		end)
-	end
-	connections = {}
-	if Env.__CarTHub == Controller then
-		Env.__CarTHub = nil
-	end
+	Relay.ws = ws
+	Relay.mode = "ws"
 	pcall(function()
-		screenGui:Destroy()
+		ws.OnMessage:Connect(function(m) Relay.onMessage(m) end)
+		ws.OnClose:Connect(function()
+			if Relay.ws == ws then
+				Relay.ws = nil
+				Relay.mode = "poll"
+				log("WebSocket zavřen, přepínám na polling")
+			end
+		end)
 	end)
-	print("[CarTHub] ukončeno: " .. tostring(reason))
+	log("Relay WebSocket připojen")
+	return true
 end
-Controller.unload = unload
-connect(screenGui.Destroying, function()
-	unload("GUI bylo odstraněno", true)
-end)
 
---------------------------------------------------------------------------------
--- 11) Start
---------------------------------------------------------------------------------
--- Ověření výsledku minulého přechodu: skutečné porovnání JobId, žádná simulace.
-local function verifyArrival()
-	local pending = Settings.pendingHop
-	if not pending then
-		return nil
+function Relay.poll()
+	local url = Relay.base() .. "/feed?since=" .. math.floor(Relay.seq) .. "&token=" .. urlEncode(Settings.relayToken)
+	local body, status = http({ Url = url, Method = "GET", Headers = { ["X-Token"] = Settings.relayToken } })
+	if status ~= 200 then return false, status end
+	local d = jdecode(body)
+	if type(d) ~= "table" then return false, "json" end
+	Relay.handle(d.findings)
+	if type(d.dead) == "table" then
+		for _, j in ipairs(d.dead) do Feed.markDead(j) end
 	end
-	Settings.pendingHop = nil
-	local current = game.JobId
-	local fromId, nowId = Logic.shortId(pending.from), Logic.shortId(current)
-	if pending.kind == "rejoin" then
-		if current == pending.from then
-			Settings.stats.confirmed = Settings.stats.confirmed + 1
-			log("ok", "Rejoin potvrzen: znovu v serveru " .. nowId)
-			return "Rejoin potvrzen (server " .. nowId .. ")"
+	Relay.seq = tonumber(d.seq) or Relay.seq
+	return true
+end
+
+function Relay.disconnect()
+	if Relay.ws then
+		local ws = Relay.ws
+		Relay.ws = nil
+		pcall(function() ws:Close() end)
+	end
+	Relay.mode = "off"
+end
+
+function Relay.service()
+	if not Relay.configured() then
+		Runtime.relayState = "relay není nastavený (Nastavení)"
+		return
+	end
+	if Relay.mode ~= "ws" and WS_CONNECT and os.clock() - Relay.lastWsTry >= CONFIG.WS_RETRY then
+		Relay.lastWsTry = os.clock()
+		if Relay.connectWS() then
+			Runtime.relayState = "WebSocket"
+			return
 		end
-		log("warn", "Rejoin skončil v jiném serveru: " .. nowId)
-		return "Rejoin skončil v jiném serveru (" .. nowId .. ")"
 	end
-	if current == pending.from then
-		log("warn", "Pořád stejný server " .. nowId .. " – přechod se neprovedl")
-		return "Pořád stejný server – přechod se neprovedl"
+	if Relay.mode == "ws" then
+		Runtime.relayState = "WebSocket"
+		return
 	end
-	Settings.stats.confirmed = Settings.stats.confirmed + 1
-	if pending.kind == "hop" and current ~= pending.to then
-		log("warn", string.format("Roblox tě dal do %s místo vybraného %s", nowId, Logic.shortId(pending.to)))
-		return "Přechod hotový: " .. fromId .. " » " .. nowId .. " (jiný než vybraný)"
+	Relay.mode = "poll"
+	if os.clock() - Relay.lastPoll >= CONFIG.POLL_INTERVAL then
+		Relay.lastPoll = os.clock()
+		local ok, st = Relay.poll()
+		Runtime.relayState = ok and "polling OK" or ("polling chyba " .. tostring(st))
 	end
-	log("ok", "Přechod potvrzen: " .. fromId .. " » " .. nowId)
-	return "Přechod potvrzen: " .. fromId .. " » " .. nowId
 end
 
-applyLayout()
-connect(screenGui:GetPropertyChangedSignal("AbsoluteSize"), applyLayout)
-setWindowOpen(Settings.window.open, false)
-UI.dwellStepper.setText(Logic.formatDwell(Settings.dwellSeconds))
-saveCoreFile()
-
-log(
-	"info",
-	string.format(
-		"CarTHub %s spuštěn %s (GUI: %s)",
-		VERSION,
-		LAUNCH_MODE == "teleport" and "po teleportu" or "ručně",
-		UI.mountedIn
-	)
-)
-if Store.problem then
-	log("warn", "Úložiště: " .. Store.problem)
-end
-if not Exec.queueOnTeleport then
-	log("warn", "Executor nemá queue_on_teleport – po přechodu se CarTHub sám nespustí")
+function Joiner.eligible(f)
+	if Feed.dead[f.jobId] or State.tried[f.jobId] then return false end
+	if f.jobId == game.JobId:lower() then return false end
+	if Feed.age(f) > (tonumber(Settings.joinMaxAge) or 45) then return false end
+	if f.maxPlayers > 0 and f.players >= f.maxPlayers then return false end
+	return Core.matchFilter(f, Filter) and Core.serverOk(f.players, Filter)
 end
 
-local arrival = verifyArrival()
-Settings.visited = Logic.addVisited(Settings.visited, game.JobId, os.time(), CONFIG.visitedTTL, CONFIG.maxVisited)
-saveSettingsNow()
-refreshInfo()
-refreshCapabilities()
-refreshNotes()
+function Joiner.join(f, manual)
+	if Joiner.busy then return end
+	Joiner.busy = true
+	State.tried[f.jobId] = os.time()
+	local hasTarget = (f.name ~= nil and f.name ~= "") or (tonumber(f.gen) or 0) > 0
+	-- A bare Job ID join has nothing to verify after arrival.
+	State.joinTarget = hasTarget and { jobId = f.jobId, name = f.name or "", gen = f.gen or 0 } or { jobId = "", name = "", gen = 0 }
+	Runtime.sub = "join"
+	log(string.format("Připojuji: %s %s/s (%d/%d)", tostring(f.name), Core.formatAmount(f.gen), math.floor(f.players or 0), math.floor(f.maxPlayers or 0)))
+	local _, kind, msg = TP.go(f.jobId)
+	Joiner.busy = false
+	if kind == "stopped" then return end
+	State.joinTarget = { jobId = "", name = "", gen = 0 }
+	saveState()
+	if kind == "full" or kind == "gone" then Feed.markDead(f.jobId) end
+	if kind == "gone" then Relay.dead(f.jobId) end
+	handleTeleportFailure(kind, msg, { id = f.jobId })
+	if manual then refresh() end
+end
 
-if Settings.rejoinerEnabled then
-	scheduleDwell(arrival, arrival and "ok" or "waiting")
-	if not arrival then
-		log("info", "Server Rejoiner je zapnutý – další přechod za " .. Logic.formatDwell(Settings.dwellSeconds))
+function Joiner.consider()
+	if Runtime.mode ~= "joiner" or Runtime.paused or Runtime.verifying or Joiner.busy or not Settings.autoJoin then return end
+	local best
+	for _, f in ipairs(Feed.items) do
+		if Joiner.eligible(f) and (not best or f.gen > best.gen) then best = f end
 	end
-elseif arrival then
-	setStatus("ok", arrival)
-else
-	setStatus("off", "Vypnuto – zapni přepínač nahoře")
+	if best then Joiner.join(best) end
 end
 
--- Smyčka 1× za sekundu: stav připojení + uložení změn
-task.spawn(function()
-	while isAlive() do
-		pcall(refreshInfo)
-		if Store.dirty then
-			saveSettingsNow()
+-------------------------------------------------- found / arrival flows
+local function onFound(items, source)
+	Runtime.found = { items = items, jobId = game.JobId, at = os.time() }
+	State.stats.found = State.stats.found + 1
+	if Settings.espOnFound then ESP.show(items) end
+	local top = items[1]
+	log(string.format("NALEZENO (%s): %s %s/s%s, majitel %s", source, tostring(top.name), Core.formatAmount(top.gen),
+		top.mutation and (" " .. top.mutation) or "", tostring(top.owner or "?")))
+	notify("Nalezeno!", tostring(top.name) .. " " .. Core.formatAmount(top.gen) .. "/s")
+	task.spawn(function() Webhook.send("Nalezeno: " .. tostring(top.name), items, 16766720) end)
+end
+
+local function finderArrival()
+	Runtime.sub = "scan"
+	local r = scanSettled()
+	State.stats.scanned = State.stats.scanned + 1
+	saveState()
+	if not r then return false end
+	log(string.format("Server: %d brainrotů v %d bázích, top %s", #r.items, r.plotsOwned, describeTop(r)))
+	if not r.hasPlots then log("Složka '" .. GAME.PATHS.PLOTS .. "' nenalezena: udělej Diagnostický dump (Info).") end
+	local matches = Core.findMatches(r.items, Filter)
+	if #matches > 0 then
+		onFound(matches, "finder")
+		setMode("idle")
+		Runtime.sub = "found"
+		return true
+	end
+	return false
+end
+
+local function scannerArrival()
+	Runtime.sub = "scan"
+	local r = scanSettled()
+	State.stats.scanned = State.stats.scanned + 1
+	if not r then saveState() return end
+	local minReport = Core.parseAmount(Settings.reportMin) or 0
+	local minHook = Core.parseAmount(Settings.webhookMin) or 0
+	local out, hook = {}, {}
+	for _, it in ipairs(r.items) do
+		if it.gen >= minReport and #out < CONFIG.REPORT_MAX_ITEMS then
+			table.insert(out, { name = it.name, gen = it.gen, genText = it.genText, mutation = it.mutation, rarity = it.rarity })
 		end
-		task.wait(1)
+		if it.gen >= minHook and #hook < 8 then table.insert(hook, it) end
 	end
-end)
+	log(string.format("Sken: %d brainrotů, top %s, k nahlášení %d", #r.items, describeTop(r), #out))
+	if #out > 0 and Relay.configured() then
+		if Relay.report(out) then State.stats.reported = State.stats.reported + #out end
+	end
+	if #hook > 0 then Webhook.send("Scanner: " .. tostring(hook[1].name), hook, 49407) end
+	saveState()
+end
 
--- Smyčka rejoineru 4× za sekundu (jen kontrola časů, žádná práce navíc)
+local function joinerArrival()
+	local t = State.joinTarget
+	if type(t) ~= "table" or type(t.jobId) ~= "string" or t.jobId == "" or t.jobId:lower() ~= game.JobId:lower() then return end
+	State.joinTarget = { jobId = "", name = "", gen = 0 }
+	saveState()
+	Runtime.sub = "scan"
+	Runtime.verifying = true -- no auto join elsewhere until this server is checked
+	local r = scanSettled()
+	Runtime.verifying = false
+	local hit
+	if r then
+		local want = (t.name or ""):lower()
+		for _, it in ipairs(r.items) do
+			local same = (want ~= "" and want ~= "?" and it.name:lower() == want)
+				or ((want == "" or want == "?") and t.gen > 0 and math.abs(it.gen - t.gen) <= t.gen * 0.02)
+			if same then hit = it break end
+		end
+	end
+	if hit then
+		onFound({ hit }, "joiner")
+		if Runtime.mode == "joiner" then Runtime.paused = true end
+		Runtime.sub = "found"
+	else
+		log("Cíl " .. tostring(t.name) .. " tu už není (ukraden / odešel).")
+		Relay.dead(game.JobId)
+		Feed.markDead(game.JobId)
+		Runtime.sub = (Runtime.mode == "joiner") and "listen" or "idle"
+	end
+	if refresh then refresh() end
+end
+
+local function arrivalCheck()
+	local job = game.JobId:lower()
+	State.visited[job] = os.time()
+	if type(State.pending) == "string" and State.pending ~= "" and State.pending:lower() == job then
+		State.stats.hops = State.stats.hops + 1
+		log("Skok OK -> " .. job:sub(1, 8))
+	end
+	State.pending = ""
+	saveState()
+	if type(State.joinTarget) == "table" and State.joinTarget.jobId ~= "" then
+		task.spawn(joinerArrival)
+	end
+end
+
+-------------------------------------------------- diagnostics
+local Diag = {}
+
+function Diag.caps()
+	return string.format("request %s | soubory %s | queue_on_teleport %s | WebSocket %s | schránka %s | gethui %s",
+		yn(REQUEST), yn(Store.ok()), yn(QUEUE), yn(WS_CONNECT), yn(CLIP), yn(HUI))
+end
+
+function Diag.dump()
+	local out = {}
+	local function w(s) table.insert(out, s) end
+	local function textOf(inst)
+		if isA(inst, "TextLabel") or isA(inst, "TextButton") or isA(inst, "TextBox") then
+			return ' "' .. Core.stripRich(Core.safeGet(inst, "Text")):sub(1, 60) .. '"'
+		end
+		return ""
+	end
+	local lines = 0
+	local function tree(inst, depth, maxDepth, perLevel)
+		if lines > 700 then return end
+		lines = lines + 1
+		w(string.rep("  ", depth) .. inst.Name .. " [" .. inst.ClassName .. "]" .. textOf(inst))
+		if depth >= maxDepth then return end
+		local kids = inst:GetChildren()
+		for i, c in ipairs(kids) do
+			if i > perLevel then
+				w(string.rep("  ", depth + 1) .. "... +" .. (#kids - perLevel) .. " dalších")
+				break
+			end
+			tree(c, depth + 1, maxDepth, perLevel)
+		end
+	end
+	w("WexHub Finder " .. Core.VERSION .. " dump " .. os.date("%Y-%m-%d %H:%M:%S"))
+	w("Executor: " .. execName() .. " | " .. Diag.caps())
+	w("PlaceId " .. Core.fmtId(game.PlaceId) .. " (čekám " .. Core.fmtId(GAME.PLACE_ID) .. ") JobId " .. game.JobId)
+	w("Hráči " .. #Players:GetPlayers() .. "/" .. tostring(Players.MaxPlayers) .. " | StreamingEnabled " .. tostring(Core.safeGet(workspace, "StreamingEnabled")))
+	w("Auto pokračování po skoku: " .. yn(canAutoContinue()))
+	w("")
+	w("== workspace děti ==")
+	for i, c in ipairs(workspace:GetChildren()) do
+		if i > 120 then w("  ...") break end
+		w("  " .. c.Name .. " [" .. c.ClassName .. "] dětí " .. #c:GetChildren())
+	end
+	local plots = workspace:FindFirstChild(GAME.PATHS.PLOTS)
+	w("")
+	if plots then
+		w("== " .. GAME.PATHS.PLOTS .. ": " .. #plots:GetChildren() .. " bází ==")
+		local sample
+		for _, p in ipairs(plots:GetChildren()) do
+			local pods = p:FindFirstChild(GAME.PATHS.PODIUMS)
+			if pods and #pods:GetChildren() > 0 then sample = p break end
+		end
+		sample = sample or plots:GetChildren()[1]
+		if sample then
+			w("-- vzorová báze: " .. sample:GetFullName())
+			tree(sample, 0, 7, 6)
+		end
+	else
+		w("== složka " .. GAME.PATHS.PLOTS .. " NENALEZENA ==")
+	end
+	w("")
+	w("== BillboardGui s textem '$x/s' (celý workspace, max 40) ==")
+	local count, visitedN = 0, 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		visitedN = visitedN + 1
+		if visitedN > 400000 or count >= 40 then break end
+		if isA(d, "BillboardGui") and Core.hasRateLabel(d) then
+			count = count + 1
+			local ad = Core.safeGet(d, "Adornee")
+			w(d:GetFullName() .. "  adornee=" .. (ad and ad:GetFullName() or "nil"))
+			for _, l in ipairs(d:GetDescendants()) do
+				if isA(l, "TextLabel") then
+					w("    " .. l.Name .. " = \"" .. Core.stripRich(Core.safeGet(l, "Text")):sub(1, 60) .. "\" visible=" .. tostring(Core.safeGet(l, "Visible")))
+				end
+			end
+		end
+	end
+	w("nalezeno " .. count)
+	local r = scanNow()
+	w("")
+	if r then
+		w(string.format("== sken: báze %d (obsazené %d), overheady %d, brainroty %d (known %d, generic %d), nečitelné %d, ignorované %d, moje %d, pás %d ==",
+			r.plots, r.plotsOwned, r.overheads, #r.items, r.known, r.generic, r.unparsed, r.ignored, r.skippedOwn, r.skippedConveyor))
+		for i, it in ipairs(r.items) do
+			if i > 25 then break end
+			w(string.format("  %s | %s/s (%s) | %s | %s | majitel %s | %s", tostring(it.name), Core.formatAmount(it.gen), tostring(it.genText),
+				tostring(it.rarity), tostring(it.mutation), tostring(it.owner), it.strategy))
+		end
+	end
+	local text = table.concat(out, "\n")
+	local fname = "dump_" .. os.time() .. ".txt"
+	local saved = Store.writeText(fname, text)
+	local copied = clip(text)
+	log("Dump: " .. (saved and ("uloženo " .. CONFIG.DATA_DIR .. "/" .. fname) or "neuloženo") .. (copied and ", zkopírováno" or ""))
+	return text
+end
+
+-------------------------------------------------- GUI
+local function enumFont(name, fallback)
+	local ok, f = pcall(function() return Enum.Font[name] end)
+	if ok and f then return f end
+	return Enum.Font[fallback]
+end
+FONT = enumFont("BuilderSans", "Gotham")
+FONT_BOLD = enumFont("BuilderSansBold", "GothamBold")
+
+local C = {
+	bg = Color3.fromRGB(16, 18, 26), panel = Color3.fromRGB(27, 30, 41), panel2 = Color3.fromRGB(39, 43, 58),
+	accent = Color3.fromRGB(0, 190, 255), good = Color3.fromRGB(40, 180, 100), bad = Color3.fromRGB(215, 70, 60),
+	warn = Color3.fromRGB(235, 185, 20), text = Color3.fromRGB(236, 239, 246), dim = Color3.fromRGB(150, 157, 175),
+}
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+local function corner(o, r) return new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
+
+local function guiParent()
+	if HUI then
+		local ok, h = pcall(HUI)
+		if ok and h then return h end
+	end
+	local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+	if ok and cg then
+		local writable = pcall(function()
+			local f = Instance.new("Folder")
+			f.Parent = cg
+			f:Destroy()
+		end)
+		if writable then return cg end
+	end
+	return LP:WaitForChild("PlayerGui")
+end
+
+local function makeDraggable(handle, target)
+	local dragging, startInput, startPos = false, nil, nil
+	connect(handle.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInput, startPos = true, input.Position, target.Position
+			local c
+			c = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if c then c:Disconnect() end
+				end
+			end)
+		end
+	end)
+	connect(UIS.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+end
+
+local function safeCall(fn, ...)
+	local args = { ... }
+	local n = select("#", ...)
+	task.spawn(function()
+		local ok, err = pcall(fn, unpack(args, 1, n))
+		if not ok then log("Chyba: " .. tostring(err)) end
+	end)
+end
+
+local tabs, tabOrder = {}, {}
+
+local function addTab(bar, pages, name)
+	local b = new("TextButton", {
+		Size = UDim2.new(0.2, -4, 1, 0), BackgroundColor3 = C.panel2, Text = name, TextColor3 = C.dim,
+		Font = FONT_BOLD, TextSize = 12, AutoButtonColor = true, LayoutOrder = #tabOrder + 1, BorderSizePixel = 0,
+	}, bar)
+	corner(b, 6)
+	local page = new("ScrollingFrame", {
+		Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4,
+		CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false,
+	}, pages)
+	new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+	local t = { btn = b, page = page, n = 0 }
+	tabs[name] = t
+	table.insert(tabOrder, name)
+	connect(b.Activated, function() Gui.select(name) end)
+	return t
+end
+
+local function nextOrder(tab)
+	tab.n = tab.n + 1
+	return tab.n
+end
+
+local function header(tab, text)
+	return new("TextLabel", {
+		Size = UDim2.new(1, -6, 0, 20), BackgroundTransparency = 1, Text = text, TextColor3 = C.accent,
+		Font = FONT_BOLD, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(tab),
+	}, tab.page)
+end
+
+local function button(tab, text, color, cb)
+	local b = new("TextButton", {
+		Size = UDim2.new(1, -6, 0, 34), BackgroundColor3 = color or C.panel2, Text = text, TextColor3 = C.text,
+		Font = FONT_BOLD, TextSize = 14, AutoButtonColor = true, LayoutOrder = nextOrder(tab), BorderSizePixel = 0,
+	}, tab.page)
+	corner(b, 6)
+	connect(b.Activated, function() safeCall(cb, b) end)
+	return b
+end
+
+local function toggle(tab, text, get, set)
+	local b
+	local function paint()
+		local on = get() == true
+		b.Text = text .. ": " .. (on and "ZAP" or "VYP")
+		b.BackgroundColor3 = on and C.good or C.panel2
+	end
+	b = button(tab, text, nil, function()
+		set(not get())
+		paint()
+	end)
+	paint()
+	return b, paint
+end
+
+local function choice(tab, text, options, labels, get, set)
+	local b
+	local function paint()
+		local cur = get()
+		for i, o in ipairs(options) do
+			if o == cur then b.Text = text .. ": " .. labels[i] return end
+		end
+		b.Text = text .. ": ?"
+	end
+	b = button(tab, text, nil, function()
+		local cur, idx = get(), 1
+		for i, o in ipairs(options) do
+			if o == cur then idx = i end
+		end
+		set(options[idx % #options + 1])
+		paint()
+	end)
+	paint()
+	return b
+end
+
+local function input(tab, label, get, set, placeholder)
+	local row = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 34), BackgroundColor3 = C.panel, LayoutOrder = nextOrder(tab), BorderSizePixel = 0,
+	}, tab.page)
+	corner(row, 6)
+	new("TextLabel", {
+		Size = UDim2.new(0.45, -8, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1, Text = label,
+		TextColor3 = C.dim, Font = FONT, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+	}, row)
+	local box = new("TextBox", {
+		Size = UDim2.new(0.55, -6, 1, -8), Position = UDim2.new(0.45, 0, 0, 4), BackgroundColor3 = C.panel2,
+		Text = tostring(get() or ""), PlaceholderText = placeholder or "", TextColor3 = C.text, Font = FONT,
+		TextSize = 13, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	corner(box, 4)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, box)
+	connect(box.FocusLost, function()
+		local ok, norm = set(box.Text)
+		box.TextColor3 = (ok == false) and C.bad or C.text
+		if norm ~= nil then box.Text = tostring(norm) else box.Text = tostring(get() or "") end
+	end)
+	return box
+end
+
+local function textBlock(tab, height)
+	local l = new("TextLabel", {
+		Size = UDim2.new(1, -6, 0, height or 40), BackgroundColor3 = C.panel, Text = "", TextColor3 = C.text,
+		Font = FONT, TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top, LayoutOrder = nextOrder(tab), BorderSizePixel = 0,
+	}, tab.page)
+	corner(l, 6)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 6) }, l)
+	return l
+end
+
+local function listBox(tab)
+	local f = new("Frame", {
+		Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(tab),
+	}, tab.page)
+	new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, f)
+	return f
+end
+
+local function clearList(f)
+	for _, c in ipairs(f:GetChildren()) do
+		if not c:IsA("UIListLayout") then c:Destroy() end
+	end
+end
+
+local function listRow(f, order, text, btnText, color, cb)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.panel, LayoutOrder = order, BorderSizePixel = 0,
+	}, f)
+	corner(row, 6)
+	local w = btnText and -70 or -10
+	new("TextLabel", {
+		Size = UDim2.new(1, w, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1, Text = text,
+		TextColor3 = color or C.text, Font = FONT, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	if btnText then
+		local b = new("TextButton", {
+			Size = UDim2.new(0, 58, 1, -6), Position = UDim2.new(1, -62, 0, 3), BackgroundColor3 = C.accent,
+			Text = btnText, TextColor3 = Color3.fromRGB(10, 12, 18), Font = FONT_BOLD, TextSize = 12, BorderSizePixel = 0,
+		}, row)
+		corner(b, 5)
+		connect(b.Activated, function() safeCall(cb) end)
+	end
+	return row
+end
+
+local MODE_NAMES = { idle = "NEČINNÝ", finder = "FINDER", scanner = "SCANNER (bot)", joiner = "JOINER" }
+local SUB_NAMES = {
+	idle = "", start = "startuji", scan = "skenuji server", hop = "skáču na další server",
+	found = "NALEZENO", blocked = "teleport blokován", listen = "čekám na nálezy", join = "připojuji se",
+}
+
+function Gui.select(name)
+	for n, t in pairs(tabs) do
+		local on = n == name
+		t.page.Visible = on
+		t.btn.BackgroundColor3 = on and C.accent or C.panel2
+		t.btn.TextColor3 = on and Color3.fromRGB(10, 12, 18) or C.dim
+	end
+end
+
+local function amountSetter(get, setv)
+	return function(text)
+		local t = Core.trim(text)
+		if t == "" then setv("") saveSettings() return true, "" end
+		local v = Core.parseAmount(t)
+		if not v then return false, nil end
+		setv(t:upper())
+		saveSettings()
+		return true, t:upper()
+	end
+end
+
+local function intSetter(lo, hi, setv)
+	return function(text)
+		local v = tonumber(Core.trim(text))
+		if not v then return false, nil end
+		v = clamp(math.floor(v), lo, hi)
+		setv(v)
+		saveSettings()
+		return true, v
+	end
+end
+
+local function numSetter(lo, hi, setv)
+	return function(text)
+		local v = tonumber(Core.trim(text))
+		if not v then return false, nil end
+		v = clamp(v, lo, hi)
+		setv(v)
+		saveSettings()
+		return true, v
+	end
+end
+
+local function textSetter(setv, validate)
+	return function(text)
+		local t = Core.trim(text)
+		if validate and t ~= "" and not validate(t) then return false, nil end
+		setv(t)
+		saveSettings()
+		return true, t
+	end
+end
+
+function Gui.build()
+	local root = guiParent()
+	local sg = new("ScreenGui", { Name = "WexHubFinder", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
+	if type(syn) == "table" and type(syn.protect_gui) == "function" then pcall(syn.protect_gui, sg) end
+	sg.Parent = root
+	Gui.sg = sg
+	Gui.espFolder = new("Folder", { Name = "WexHubFinderESP" }, root)
+
+	local main = new("Frame", {
+		Name = "Main", Size = UDim2.new(0, 340, 0, 440), Position = UDim2.new(0, 16, 0.5, -220),
+		BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true,
+	}, sg)
+	corner(main, 10)
+	new("UIStroke", { Color = C.accent, Thickness = 1, Transparency = 0.55 }, main)
+	local scale = new("UIScale", {}, main)
+	local cam = workspace.CurrentCamera
+	if cam then
+		local vp = cam.ViewportSize
+		scale.Scale = clamp(math.min(1, vp.X / 380, vp.Y / 500), 0.6, 1)
+	end
+	Gui.main = main
+
+	local title = new("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.panel, BorderSizePixel = 0, Active = true }, main)
+	corner(title, 10)
+	new("TextLabel", {
+		Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1,
+		Text = "WexHub - Finder v" .. Core.VERSION, TextColor3 = C.text, Font = FONT_BOLD, TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, title)
+	local function titleBtn(text, x, cb)
+		local b = new("TextButton", {
+			Size = UDim2.new(0, 30, 0, 26), Position = UDim2.new(1, x, 0, 4), BackgroundColor3 = C.panel2,
+			Text = text, TextColor3 = C.text, Font = FONT_BOLD, TextSize = 16, BorderSizePixel = 0,
+		}, title)
+		corner(b, 6)
+		connect(b.Activated, cb)
+		return b
+	end
+	makeDraggable(title, main)
+
+	local mini = new("TextButton", {
+		Size = UDim2.new(0, 52, 0, 52), Position = UDim2.new(0, 16, 0.5, -26), BackgroundColor3 = C.panel,
+		Text = "WX", TextColor3 = C.accent, Font = FONT_BOLD, TextSize = 18, Visible = false, BorderSizePixel = 0, Active = true,
+	}, sg)
+	corner(mini, 26)
+	new("UIStroke", { Color = C.accent, Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, mini)
+	makeDraggable(mini, mini)
+	Gui.mini = mini
+	connect(mini.Activated, function()
+		mini.Visible = false
+		main.Visible = true
+	end)
+	titleBtn("-", -70, function()
+		main.Visible = false
+		mini.Visible = true
+	end)
+	titleBtn("x", -36, function()
+		mini.Visible = false
+		main.Visible = false
+		log("GUI skryto. Spusť skript znovu pro zobrazení, nebo Info -> Ukončit.")
+	end)
+
+	Gui.status = new("TextLabel", {
+		Size = UDim2.new(1, -16, 0, 46), Position = UDim2.new(0, 8, 0, 40), BackgroundColor3 = C.panel, Text = "",
+		TextColor3 = C.text, Font = FONT, TextSize = 12, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top, BorderSizePixel = 0,
+	}, main)
+	corner(Gui.status, 6)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 5) }, Gui.status)
+
+	local bar = new("Frame", { Size = UDim2.new(1, -16, 0, 28), Position = UDim2.new(0, 8, 0, 92), BackgroundTransparency = 1 }, main)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, bar)
+	local pages = new("Frame", { Size = UDim2.new(1, -16, 1, -132), Position = UDim2.new(0, 8, 0, 126), BackgroundTransparency = 1 }, main)
+
+	------------------------------------------------ Finder tab
+	local tF = addTab(bar, pages, "Finder")
+	Gui.finderBtn = button(tF, "START FINDER", C.good, function()
+		if Runtime.mode == "finder" then
+			setMode("idle")
+			log("Finder zastaven.")
+		else
+			ESP.clear()
+			Runtime.found = nil
+			TP.strikes = 0
+			setMode("finder")
+			if not canAutoContinue() then
+				log("Pozor: po skoku se skript sám nespustí, pokud není v Autoexecute nebo uložený jako " .. CONFIG.SCRIPT_FILE .. " (viz README).")
+			end
+			log("Finder spuštěn. Filtr: min " .. Core.formatAmount(Filter.minGen) .. "/s")
+		end
+	end)
+	button(tF, "Skenovat tento server", nil, function()
+		local r = scanNow()
+		if r then log(string.format("Sken: %d brainrotů, top %s", #r.items, describeTop(r))) end
+	end)
+	button(tF, "ESP na shody s filtrem", nil, function()
+		local r = Runtime.lastScan or scanNow()
+		if not r then return end
+		local m = Core.findMatches(r.items, Filter)
+		if #m == 0 then
+			log("Žádná shoda s filtrem, ukazuji top 5.")
+			m = {}
+			for i = 1, math.min(5, #r.items) do m[i] = r.items[i] end
+		end
+		ESP.show(m)
+	end)
+	button(tF, "Vypnout ESP", nil, function() ESP.clear() end)
+	button(tF, "Kopírovat odkaz na tento server", nil, function()
+		local ok = clip(Core.joinLink(game.PlaceId, game.JobId))
+		log(ok and "Odkaz zkopírován." or ("Schránka nejde. Job ID: " .. game.JobId))
+	end)
+	header(tF, "Výsledky posledního skenu")
+	Gui.resultsInfo = textBlock(tF, 34)
+	Gui.resultsList = listBox(tF)
+
+	------------------------------------------------ Joiner tab
+	local tJ = addTab(bar, pages, "Joiner")
+	Gui.joinerBtn = button(tJ, "START JOINER", C.good, function()
+		if Runtime.mode == "joiner" then
+			setMode("idle")
+			Relay.disconnect()
+			log("Joiner zastaven.")
+		else
+			if not Relay.configured() then log("Nejdřív nastav Relay URL a token (Nastavení).") return end
+			TP.strikes = 0
+			setMode("joiner")
+			log("Joiner spuštěn.")
+		end
+	end)
+	toggle(tJ, "Auto join", function() return Settings.autoJoin end, function(v) Settings.autoJoin = v saveSettings() end)
+	button(tJ, "Pokračovat v auto join (po nálezu)", nil, function()
+		Runtime.paused = false
+		ESP.clear()
+		log("Auto join pokračuje.")
+	end)
+	Gui.relayInfo = textBlock(tJ, 34)
+	header(tJ, "Živý feed nálezů")
+	Gui.feedList = listBox(tJ)
+	header(tJ, "Ruční připojení")
+	local manualJob = ""
+	input(tJ, "Job ID", function() return manualJob end, function(t)
+		t = Core.trim(t):lower()
+		if t ~= "" and not Core.isGuid(t) then return false, nil end
+		manualJob = t
+		return true, t
+	end, "xxxxxxxx-xxxx-...")
+	button(tJ, "Připojit na Job ID", nil, function()
+		if not Core.isGuid(manualJob) then log("Neplatné Job ID.") return end
+		Joiner.join({ jobId = manualJob, name = "", gen = 0, players = 0, maxPlayers = 0 }, true)
+	end)
+	header(tJ, "Scanner bot (alt účty)")
+	Gui.scannerBtn = button(tJ, "START SCANNER", C.warn, function()
+		if Runtime.mode == "scanner" then
+			setMode("idle")
+			log("Scanner zastaven.")
+		else
+			if not Relay.configured() and Settings.webhookUrl == "" then
+				log("Scanner potřebuje relay nebo Discord webhook (Nastavení).")
+				return
+			end
+			TP.strikes = 0
+			setMode("scanner")
+			log("Scanner spuštěn: hlásí vše od " .. Core.formatAmount(Core.parseAmount(Settings.reportMin) or 0) .. "/s.")
+		end
+	end)
+
+	------------------------------------------------ Filter tab
+	local tL = addTab(bar, pages, "Filtry")
+	local F = Settings.filter
+	header(tL, "Brainrot")
+	input(tL, "Min za sekundu", function() return F.minGen end, amountSetter(nil, function(v) F.minGen = v end), "např. 10M")
+	input(tL, "Max za sekundu", function() return F.maxGen end, amountSetter(nil, function(v) F.maxGen = v end), "prázdné = bez limitu")
+	input(tL, "Jméno obsahuje", function() return F.include end, textSetter(function(v) F.include = v end), "čárkou: garama, la grande")
+	input(tL, "Vynechat jména", function() return F.exclude end, textSetter(function(v) F.exclude = v end), "čárkou")
+	input(tL, "Mutace", function() return F.mutations end, textSetter(function(v) F.mutations = v end), "čárkou, prázdné = jakákoli")
+	input(tL, "Rarita", function() return F.rarities end, textSetter(function(v) F.rarities = v end), "např. secret, god")
+	toggle(tL, "Vynechat neznámá jména", function() return F.ignoreUnknown end, function(v) F.ignoreUnknown = v saveSettings() end)
+	header(tL, "Server")
+	input(tL, "Min hráčů", function() return F.minPlayers end, intSetter(0, 100, function(v) F.minPlayers = v end))
+	input(tL, "Max hráčů", function() return F.maxPlayers end, intSetter(0, 100, function(v) F.maxPlayers = v end))
+	toggle(tL, "Počítat i moji bázi", function() return Settings.includeOwn end, function(v) Settings.includeOwn = v saveSettings() end)
+	toggle(tL, "Počítat i pás v obchodě", function() return Settings.includeConveyor end, function(v) Settings.includeConveyor = v saveSettings() end)
+
+	------------------------------------------------ Settings tab
+	local tS = addTab(bar, pages, "Nastav.")
+	header(tS, "Relay server (profi režim)")
+	input(tS, "Relay URL", function() return Settings.relayUrl end, textSetter(function(v) Settings.relayUrl = v end,
+		function(t) return t:match("^https?://[%w%.%-:]+") ~= nil end), "https://tvuj-relay...")
+	input(tS, "Relay token", function() return Settings.relayToken end, textSetter(function(v) Settings.relayToken = v end), "stejný jako TOKEN na serveru")
+	button(tS, "Test relay", nil, function()
+		if Settings.relayUrl == "" then log("Relay URL je prázdná.") return end
+		local body, status = http({ Url = Relay.base() .. "/health", Method = "GET" })
+		log("Relay /health: HTTP " .. tostring(status) .. " " .. tostring(body or ""):sub(1, 120))
+	end)
+	header(tS, "Discord webhook (volitelné)")
+	input(tS, "Webhook URL", function() return Settings.webhookUrl end, textSetter(function(v) Settings.webhookUrl = v end,
+		function(t) return t:match("^https://[%w%.%-]*discord[%w%.%-]*%.com/api/webhooks/") ~= nil end), "https://discord.com/api/webhooks/...")
+	input(tS, "Webhook od", function() return Settings.webhookMin end, amountSetter(nil, function(v) Settings.webhookMin = v end), "např. 10M")
+	button(tS, "Test webhook", nil, function()
+		local ok = Webhook.send("Test WexHub Finder", { { name = "Test", gen = 1e6 } }, 49407)
+		log(ok and "Webhook OK." or "Webhook selhal (URL?).")
+	end)
+	header(tS, "Hopping a scanner")
+	choice(tS, "Pořadí serverů", { "most", "least", "random" }, { "nejplnější", "nejprázdnější", "náhodně" },
+		function() return Settings.order end, function(v) Settings.order = v Pool.pages = CONFIG.SERVER_PAGES saveSettings() end)
+	input(tS, "Pauza mezi skoky (s)", function() return Settings.hopDelay end, numSetter(0.2, 30, function(v) Settings.hopDelay = v end))
+	input(tS, "Scanner hlásí od", function() return Settings.reportMin end, amountSetter(nil, function(v) Settings.reportMin = v end), "např. 1M")
+	input(tS, "Max stáří nálezu (s)", function() return Settings.joinMaxAge end, intSetter(5, 600, function(v) Settings.joinMaxAge = v end))
+	toggle(tS, "ESP při nálezu", function() return Settings.espOnFound end, function(v) Settings.espOnFound = v saveSettings() end)
+	toggle(tS, "Notifikace", function() return Settings.notify end, function(v) Settings.notify = v saveSettings() end)
+
+	------------------------------------------------ Info tab
+	local tI = addTab(bar, pages, "Info")
+	Gui.infoBlock = textBlock(tI, 96)
+	button(tI, "Diagnostický dump", C.accent, function() Diag.dump() end)
+	button(tI, "Kopírovat log", nil, function()
+		local ok = clip(table.concat(Log.lines, "\n"))
+		log(ok and "Log zkopírován." or "Schránka nejde.")
+	end)
+	button(tI, "Vymazat navštívené servery", nil, function()
+		State.visited = {}
+		State.tried = {}
+		saveState()
+		log("Seznam navštívených serverů vymazán.")
+	end)
+	button(tI, "Ukončit skript", C.bad, function() ENV.__WEXFINDER_RUNNING.stop() end)
+	header(tI, "Log")
+	Gui.logBlock = textBlock(tI, 230)
+
+	Gui.select("Finder")
+end
+
+function Gui.renderResults()
+	if not Gui.resultsList then return end
+	Gui.resultsDirty = false
+	clearList(Gui.resultsList)
+	local r = Runtime.lastScan
+	if not r then
+		Gui.resultsInfo.Text = "Zatím žádný sken."
+		return
+	end
+	Gui.resultsInfo.Text = string.format("Báze %d (obsazené %d) | overheady %d | brainroty %d | nečitelné %d | moje %d | pás %d",
+		r.plots, r.plotsOwned, r.overheads, #r.items, r.unparsed, r.skippedOwn, r.skippedConveyor)
+	for i, it in ipairs(r.items) do
+		if i > 15 then break end
+		local match = Core.matchFilter(it, Filter)
+		local text = string.format("%s%s | %s/s%s | %s", match and "* " or "", tostring(it.name), Core.formatAmount(it.gen),
+			it.mutation and (" | " .. it.mutation) or "", tostring(it.owner or "?"))
+		listRow(Gui.resultsList, i, text, "ESP", match and C.warn or C.text, function() ESP.show({ it }) end)
+	end
+end
+
+function Gui.renderFeed()
+	if not Gui.feedList then return end
+	Gui.feedDirty = false
+	clearList(Gui.feedList)
+	if #Feed.items == 0 then
+		listRow(Gui.feedList, 1, Relay.configured() and "Zatím nic. Feed jede jen v režimu JOINER." or "Relay není nastavený.", nil, C.dim)
+		return
+	end
+	for i, f in ipairs(Feed.items) do
+		if i > 15 then break end
+		local ok = Core.matchFilter(f, Filter)
+		local text = string.format("%s%s | %s/s | %d/%d | %ds", ok and "* " or "", f.name, Core.formatAmount(f.gen),
+			math.floor(f.players), math.floor(f.maxPlayers), math.floor(Feed.age(f)))
+		listRow(Gui.feedList, i, text, "JOIN", ok and C.warn or C.text, function() Joiner.join(f, true) end)
+	end
+end
+
+refresh = function()
+	if not Gui.status then return end
+	local sub = SUB_NAMES[Runtime.sub] or Runtime.sub
+	local last = Log.lines[#Log.lines] or ""
+	Gui.status.Text = (MODE_NAMES[Runtime.mode] or Runtime.mode) .. (sub ~= "" and (" - " .. sub) or "")
+		.. (Runtime.paused and " (pauza)" or "") .. "\n" .. last
+	Gui.status.TextColor3 = (Runtime.sub == "found") and C.warn or ((Runtime.sub == "blocked") and C.bad or C.text)
+	Gui.finderBtn.Text = (Runtime.mode == "finder") and "STOP FINDER" or "START FINDER"
+	Gui.finderBtn.BackgroundColor3 = (Runtime.mode == "finder") and C.bad or C.good
+	Gui.joinerBtn.Text = (Runtime.mode == "joiner") and "STOP JOINER" or "START JOINER"
+	Gui.joinerBtn.BackgroundColor3 = (Runtime.mode == "joiner") and C.bad or C.good
+	Gui.scannerBtn.Text = (Runtime.mode == "scanner") and "STOP SCANNER" or "START SCANNER"
+	Gui.scannerBtn.BackgroundColor3 = (Runtime.mode == "scanner") and C.bad or C.warn
+	Gui.relayInfo.Text = "Relay: " .. tostring(Runtime.relayState) .. " | nálezů ve feedu " .. #Feed.items
+		.. (Runtime.paused and " | POZASTAVENO po nálezu" or "")
+	local s = State.stats
+	Gui.infoBlock.Text = string.format("Executor: %s\n%s\nPlaceId %s %s | StreamingEnabled %s\nAuto pokračování po skoku: %s\nSkeny %d | skoky %d | nálezy %d | nahlášeno %d | navštívené %d",
+		execName(), Diag.caps(), Core.fmtId(game.PlaceId), (game.PlaceId == GAME.PLACE_ID) and "(OK)" or "(jiná hra!)",
+		tostring(Core.safeGet(workspace, "StreamingEnabled")), yn(canAutoContinue()),
+		s.scanned, s.hops, s.found, s.reported, Core.pruneTimes(State.visited, os.time(), CONFIG.VISITED_TTL, CONFIG.VISITED_MAX))
+	if Log.dirty then
+		Log.dirty = false
+		local from = math.max(1, #Log.lines - 16)
+		local t = {}
+		for i = from, #Log.lines do table.insert(t, Log.lines[i]) end
+		Gui.logBlock.Text = table.concat(t, "\n")
+	end
+	if Gui.resultsDirty then Gui.renderResults() end
+	if Gui.feedDirty then Gui.renderFeed() end
+end
+
+-------------------------------------------------- controller
+local function tick()
+	local m = Runtime.mode
+	if m == "finder" then
+		if not Runtime.arrivedDone then
+			Runtime.arrivedDone = true
+			if finderArrival() then return end
+		end
+		if Runtime.mode == "finder" then hopAttempt() end
+	elseif m == "scanner" then
+		if not Runtime.arrivedDone then
+			Runtime.arrivedDone = true
+			scannerArrival()
+		end
+		if Runtime.mode == "scanner" then hopAttempt() end
+	elseif m == "joiner" then
+		if not Runtime.paused and not Joiner.busy and Runtime.sub ~= "scan" then Runtime.sub = "listen" end
+		Relay.service()
+		Feed.prune()
+		Joiner.consider()
+		task.wait(0.2)
+	else
+		task.wait(0.3)
+	end
+end
+
+local Api = {}
+function Api.showGui()
+	if Gui.main then
+		Gui.main.Visible = true
+		Gui.mini.Visible = false
+	end
+end
+function Api.stop()
+	if Runtime.mode ~= "idle" then setMode("idle") end
+	Runtime.alive = false
+	for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
+	ESP.clear()
+	Relay.disconnect()
+	if Gui.sg then pcall(function() Gui.sg:Destroy() end) end
+	if Gui.espFolder then pcall(function() Gui.espFolder:Destroy() end) end
+	ENV.__WEXFINDER_RUNNING = nil
+	print("[WexFinder] ukončeno")
+end
+Api.scan = scanNow
+Api.dump = function() return Diag.dump() end
+Api.setMode = setMode
+Api.core = Core
+Api._debug = {
+	Runtime = Runtime, State = State, Settings = Settings, Feed = Feed, Relay = Relay, Joiner = Joiner,
+	TP = TP, Pool = Pool, Gui = Gui, ESP = ESP, Log = Log, tick = tick, refresh = function() refresh() end,
+	getFilter = function() return Filter end, saveSettings = saveSettings,
+}
+ENV.__WEXFINDER_RUNNING = Api
+
+Gui.build()
+log("WexHub Finder " .. Core.VERSION .. " načten (" .. execName() .. ").")
+if not REQUEST then log("Executor nemá request(): server list jde jen přes HttpGet, relay POST nepojede.") end
+if not Store.ok() then log("Executor nemá writefile/readfile: nastavení a stav se po skoku neuloží.") end
+if not QUEUE then log("Executor nemá queue_on_teleport: dej skript do Autoexecute.") end
+if Runtime.mode ~= "idle" then log("Pokračuji v režimu " .. MODE_NAMES[Runtime.mode] .. ".") end
+arrivalCheck()
+refresh()
+
 task.spawn(function()
-	while isAlive() do
-		local ok, stepError = pcall(workerStep)
+	while Runtime.alive do
+		local ok, err = pcall(tick)
 		if not ok then
-			Rejoiner.busy = false
-			log("error", "Vnitřní chyba: " .. tostring(stepError))
-			scheduleNext(15, "backoff", "Vnitřní chyba", "další pokus za")
+			log("Chyba smyčky: " .. tostring(err))
+			task.wait(1)
 		end
-		task.wait(0.25)
+		task.wait(0.05)
 	end
 end)
-]==========]
 
-local compile = loadstring
-if type(compile) ~= "function" then
-	warn("[CarTHub] Tento executor nemá loadstring – CarTHub nejde spustit.")
-	return
-end
-local chunk, compileError = compile(CARTHUB_SOURCE, "=CarTHub")
-if not chunk then
-	warn("[CarTHub] Chyba při načítání: " .. tostring(compileError))
-	return
-end
-local ok, runError = pcall(chunk, CARTHUB_SOURCE, "manual")
-if not ok then
-	warn("[CarTHub] Chyba při spuštění: " .. tostring(runError))
-end
+task.spawn(function()
+	while Runtime.alive do
+		pcall(refresh)
+		task.wait(0.5)
+	end
+end)
